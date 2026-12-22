@@ -1,7 +1,7 @@
 import presetCoords from './presetCoords.json';
 import { buildRouteFromCoordArray, parseGpxXml } from './gpx.js';
 import { compileTerrainForRoute } from './terrain.js';
-import { runOsmAndWeatherRecon, SURFACE_CATEGORIES } from './recon.js';
+import { climbMeters, runOsmAndWeatherRecon, SURFACE_CATEGORIES } from './recon.js';
 import { GravelReconScene } from './scene3d.js';
 import { ElevationProfile } from './profile.js';
 
@@ -98,21 +98,27 @@ function setLoading(visible, msg = '') {
   }
 }
 
+let latestLoadId = 0;
+
 async function activateRoute(route) {
+  const loadId = ++latestLoadId;
   try {
     isPlaying = false;
     syncPlayUI();
     setLoading(true, `Compiling 3D world for "${route.name}"…`);
 
+    const progress = (msg) => setLoading(true, msg);
+    const terrainPromise = compileTerrainForRoute(route, progress);
     const [terrain, recon] = await Promise.all([
-      compileTerrainForRoute(route, (msg) => setLoading(true, msg)),
-      runOsmAndWeatherRecon(route),
+      terrainPromise,
+      runOsmAndWeatherRecon(route, progress, terrainPromise),
     ]);
+    // Someone picked another route while this one was loading
+    if (loadId !== latestLoadId) return;
 
     // Recompute route pitch now that terrain heights are populated
     const windowSteps = Math.max(1, Math.round(20 / route.stepM));
     let maxPitch = 0;
-    let gain = 0;
     for (let i = 0; i < route.points.length; i++) {
       const a = route.points[Math.max(0, i - windowSteps)];
       const b = route.points[Math.min(route.points.length - 1, i + windowSteps)];
@@ -121,13 +127,9 @@ async function activateRoute(route) {
       if (Math.abs(route.points[i].gradePct) > Math.abs(maxPitch)) {
         maxPitch = route.points[i].gradePct;
       }
-      if (i > 0) {
-        const d = route.points[i].ele - route.points[i - 1].ele;
-        if (d > 0.18) gain += d;
-      }
     }
     recon.maxPitchPct = maxPitch;
-    recon.elevGainM = Math.round(gain);
+    recon.elevGainM = climbMeters(route.points);
 
     currentRoute = route;
     currentRecon = recon;
@@ -142,7 +144,7 @@ async function activateRoute(route) {
     console.error(err);
     alert(`Could not load GPX route: ${err.message}`);
   } finally {
-    setLoading(false);
+    if (loadId === latestLoadId) setLoading(false);
   }
 }
 
@@ -157,8 +159,8 @@ function renderReconDrawer(route, recon) {
   const w = recon.weather;
   elWeatherBadge.textContent = w.verdict;
   elWeatherBadge.className = `condition-tag ${w.severity}`;
-  elWRain.textContent = `${w.rain72hMm}mm`;
-  elWWind.textContent = `${w.windKmh}km/h ${w.windCompass}`;
+  elWRain.textContent = w.available ? `${w.rain72hMm}mm` : '—';
+  elWWind.textContent = w.available ? `${w.windKmh}km/h ${w.windCompass}` : '—';
   elWTire.textContent = w.tireAdvice;
 
   elSurfaceBar.innerHTML = '';
@@ -251,11 +253,11 @@ function updateTelemetry(idx, hs = null) {
 
   elTeleTags.innerHTML = '';
   const tags = hs?.tags || pt.osmTags || {};
-  for (const k of ['highway', 'surface', 'tracktype', 'smoothness', 'barrier', 'bicycle']) {
+  for (const k of ['name', 'highway', 'surface', 'tracktype', 'smoothness', 'barrier', 'bicycle']) {
     if (tags[k]) {
       const chip = document.createElement('span');
       chip.className = 'osm-chip';
-      chip.textContent = `${k}=${tags[k]}`;
+      chip.textContent = k === 'name' ? tags[k] : `${k}=${tags[k]}`;
       elTeleTags.appendChild(chip);
     }
   }
@@ -359,6 +361,14 @@ document.querySelectorAll('.cam-btn').forEach((btn) => {
   btn.addEventListener('click', () => setCameraUI(btn.dataset.cam));
 });
 
+const elBtnPlaces = document.getElementById('btn-places');
+elBtnPlaces.addEventListener('click', () => {
+  const on = elBtnPlaces.getAttribute('aria-pressed') !== 'true';
+  elBtnPlaces.setAttribute('aria-pressed', String(on));
+  scene.labels.setEnabled(on);
+  scene.wakeRender(0.5);
+});
+
 elBtnDrawerToggle.addEventListener('click', () => {
   elDrawer.classList.toggle('closed');
 });
@@ -399,3 +409,6 @@ const qsPreset = new URLSearchParams(window.location.search).get('preset');
 const startKey = qsPreset && PRESET_META[qsPreset] ? qsPreset : 'limburg';
 elPresetSelect.value = startKey;
 activateRoute(buildRouteFromCoordArray(PRESET_META[startKey].name, PRESET_META[startKey].coords));
+
+// Handy for inspecting the scene from the console: open the app with ?debug=1
+if (new URLSearchParams(window.location.search).has('debug')) window.gravelScene = scene;

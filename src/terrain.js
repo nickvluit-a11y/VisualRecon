@@ -107,7 +107,7 @@ export async function loadTileBatchImages(kind, z, tileCoords, preferPdok = fals
     const url = `/api/tile-batch?kind=${kind}&z=${z}&pdok=${preferPdok ? '1' : '0'}&tiles=${encodeURIComponent(tilesParam)}`;
     try {
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 12000);
+      const timer = setTimeout(() => ctrl.abort(), 45000);
       const res = await fetch(url, { signal: ctrl.signal });
       clearTimeout(timer);
       if (!res.ok) continue;
@@ -150,7 +150,7 @@ export async function compileTerrainForRoute(route, onProgress) {
   const usePdok = isInsideNetherlandsInterior(centerLat, centerLon);
 
   const demSpec = chooseTileRange(minLat, maxLat, minLon, maxLon, 14, 9, 24);
-  const orthoSpec = chooseTileRange(minLat, maxLat, minLon, maxLon, 16, 11, 56);
+  const orthoSpec = chooseTileRange(minLat, maxLat, minLon, maxLon, 17, 11, 110);
 
   const z = demSpec.z;
   const n = 2 ** z;
@@ -215,8 +215,9 @@ export async function compileTerrainForRoute(route, onProgress) {
     satLoadedCount++;
   }
 
-  const gridX = 256;
-  const gridY = 256;
+  // Aim for ~12 m terrain cells so hills stay round; long routes fall back to a coarser grid
+  const gridX = Math.max(128, Math.min(512, Math.round(widthM / 12)));
+  const gridY = Math.max(128, Math.min(512, Math.round(depthM / 12)));
   const gw = gridX + 1;
   const gh = gridY + 1;
   const rawGrid = new Float32Array(gw * gh);
@@ -260,10 +261,12 @@ export async function compileTerrainForRoute(route, onProgress) {
     rawGrid.fill(base);
   }
 
-  // 4-pass Gaussian smoothing removes SRTM canopy/roof quantization lumps so urban streets stay smooth
+  // Gaussian smoothing removes canopy/roof lumps in the elevation data so streets stay smooth
   const smoothed = new Float32Array(rawGrid);
   const temp = new Float32Array(gw * gh);
-  for (let pass = 0; pass < 4; pass++) {
+  const cellM = Math.max(widthM / gridX, depthM / gridY);
+  const smoothPasses = Math.max(3, Math.min(10, Math.round((26 / cellM) ** 2)));
+  for (let pass = 0; pass < smoothPasses; pass++) {
     for (let iy = 0; iy < gh; iy++) {
       for (let ix = 0; ix < gw; ix++) {
         let sum = 0;
@@ -301,7 +304,7 @@ export async function compileTerrainForRoute(route, onProgress) {
   const cropW = (ofxMax - ofxMin) * 256;
   const cropH = (ofyMax - ofyMin) * 256;
 
-  const orthoSize = 2048;
+  const orthoSize = Math.max(cropW, cropH) > 2600 ? 4096 : 2048;
   const orthoCanvas = document.createElement('canvas');
   orthoCanvas.width = orthoSize;
   orthoCanvas.height = orthoSize;
@@ -310,8 +313,8 @@ export async function compileTerrainForRoute(route, onProgress) {
   orthoCtx.imageSmoothingQuality = 'high';
   orthoCtx.drawImage(satRawCanvas, cropX, cropY, cropW, cropH, 0, 0, orthoSize, orthoSize);
 
-  // Downsampled 512x512 pixel buffer for O(1) CPU roof-color & tree-crown sampling
-  const sampleSize = 512;
+  // Smaller pixel buffer for fast roof-colour & tree-crown lookups
+  const sampleSize = 2048;
   const sampleCanvas = document.createElement('canvas');
   sampleCanvas.width = sampleSize;
   sampleCanvas.height = sampleSize;
@@ -356,6 +359,21 @@ export async function compileTerrainForRoute(route, onProgress) {
     return sampleColorAtUV(u, v);
   }
 
+  /** Aerial-photo colour at a world position, averaged over a few metres. */
+  function sampleColorAtWorld(x, zPos) {
+    const u = x / widthM + 0.5;
+    const v = zPos / depthM + 0.5;
+    if (satLoadedCount === 0 || u < 0 || u > 1 || v < 0 || v > 1) return { r: 0.4, g: 0.42, b: 0.3, valid: false };
+    const sum = { r: 0, g: 0, b: 0, valid: true };
+    for (const [du, dv] of [[0, 0], [1.5, 0], [-1.5, 0], [0, 1.5], [0, -1.5]]) {
+      const c = sampleColorAtUV(u + du / widthM, v + dv / depthM);
+      sum.r += c.r / 5;
+      sum.g += c.g / 5;
+      sum.b += c.b / 5;
+    }
+    return sum;
+  }
+
   function sampleLandcoverAtUV(u, v) {
     if (satLoadedCount === 0) return { isTreeCanopy: false, isWater: false, lum: 0.4, greenExcess: 0 };
     const { r, g, b } = sampleColorAtUV(u, v);
@@ -377,11 +395,15 @@ export async function compileTerrainForRoute(route, onProgress) {
     const tx = cu - ix;
     const ty = cv - iy;
 
-    const h00 = smoothed[iy * gw + ix];
     const h10 = smoothed[iy * gw + ix + 1];
     const h01 = smoothed[(iy + 1) * gw + ix];
+    // Follow the two triangles the mesh is drawn with, so roads and water never sink into the ground
+    if (tx + ty <= 1) {
+      const h00 = smoothed[iy * gw + ix];
+      return h00 + (h10 - h00) * tx + (h01 - h00) * ty;
+    }
     const h11 = smoothed[(iy + 1) * gw + ix + 1];
-    return (h00 + (h10 - h00) * tx) * (1 - ty) + (h01 + (h11 - h01) * tx) * ty;
+    return h11 + (h01 - h11) * (1 - tx) + (h10 - h11) * (1 - ty);
   }
 
   function getElevationAt(lat, lon) {
@@ -457,6 +479,7 @@ export async function compileTerrainForRoute(route, onProgress) {
     depthM,
     gridX,
     gridY,
+    cellM,
     heights: smoothed,
     minEle,
     maxEle,
@@ -467,6 +490,7 @@ export async function compileTerrainForRoute(route, onProgress) {
     xrayCanvas,
     sampleLandcoverAtUV,
     sampleColorAtLatLon,
+    sampleColorAtWorld,
     latLonToUV,
     uvToLatLon,
     getElevationAt,

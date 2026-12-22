@@ -83,6 +83,8 @@ export async function fetchWorldVectorTiles(route, onProgress) {
     woodPolys: [],
     parkPolys: [],
     urbanPolys: [],
+    rails: [],
+    pois: [],
   };
 
   const z = 14;
@@ -108,10 +110,11 @@ export async function fetchWorldVectorTiles(route, onProgress) {
   }
 
   let tilesToFetch = [...tileSet.values()];
-  if (tilesToFetch.length > 22) {
+  const MAX_TILES = 88;
+  if (tilesToFetch.length > MAX_TILES) {
     const picked = [];
-    for (let i = 0; i < 22; i++) {
-      picked.push(tilesToFetch[Math.round((i / 21) * (tilesToFetch.length - 1))]);
+    for (let i = 0; i < MAX_TILES; i++) {
+      picked.push(tilesToFetch[Math.round((i / (MAX_TILES - 1)) * (tilesToFetch.length - 1))]);
     }
     tilesToFetch = picked;
   }
@@ -146,17 +149,22 @@ export async function fetchWorldVectorTiles(route, onProgress) {
 
   let buffers = [];
   try {
-    const tileQuery = tilesToFetch.map(({ tx, ty }) => `${tx},${ty}`).join(';');
-    const batchRes = await fetch(`/api/mvt-batch?z=${z}&tiles=${encodeURIComponent(tileQuery)}`);
-    if (batchRes.ok) {
+    for (let start = 0; start < tilesToFetch.length; start += 22) {
+      const tileQuery = tilesToFetch
+        .slice(start, start + 22)
+        .map(({ tx, ty }) => `${tx},${ty}`)
+        .join(';');
+      const batchRes = await fetch(`/api/mvt-batch?z=${z}&tiles=${encodeURIComponent(tileQuery)}`);
+      if (!batchRes.ok) continue;
       const json = await batchRes.json();
       if (Array.isArray(json?.tiles) && json.tiles.length > 0) {
-        buffers = json.tiles.map(({ tx, ty, b64 }) => {
+        const part = json.tiles.map(({ tx, ty, b64 }) => {
           const bin = atob(b64);
           const arr = new Uint8Array(bin.length);
           for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
           return { tx, ty, buf: arr };
         });
+        buffers.push(...part);
       }
     }
   } catch {
@@ -178,6 +186,8 @@ export async function fetchWorldVectorTiles(route, onProgress) {
   const woodPolys = [];
   const parkPolys = [];
   const urbanPolys = [];
+  const rails = [];
+  const pois = [];
   let loadedTiles = 0;
 
   for (const { tx, ty, buf } of buffers) {
@@ -214,11 +224,23 @@ export async function fetchWorldVectorTiles(route, onProgress) {
       for (let i = 0; i < bLayer.length; i++) {
         const feat = bLayer.feature(i);
         const extent = feat.extent || 4096;
+        if (feat.properties.hide_3d) continue; // outline that is replaced by its detailed parts
         const rawH = Number(feat.properties.render_height) || 0;
         const minH = Number(feat.properties.render_min_height) || 0;
         const polys = classifyMvtRings(feat.loadGeometry());
 
         for (const poly of polys) {
+          // Tiles overlap slightly: only keep a building in the tile that holds its centre
+          let mx = 0;
+          let my = 0;
+          for (const q of poly.outer) {
+            mx += q.x;
+            my += q.y;
+          }
+          mx /= poly.outer.length;
+          my /= poly.outer.length;
+          if (mx < 0 || my < 0 || mx >= extent || my >= extent) continue;
+
           const outer = ringToLatLon(poly.outer, extent);
           if (outer.length < 3) continue;
 
@@ -247,22 +269,16 @@ export async function fetchWorldVectorTiles(route, onProgress) {
           areaM2 = Math.abs(areaM2) * 0.5;
           if (areaM2 < 4.5) continue;
 
-          let heightM = rawH;
-          if (heightM <= 1.5) {
-            const hSeed = Math.abs(Math.sin(cLat * 12989.8 + cLon * 7823.3)) % 1;
-            heightM =
-              areaM2 < 26
-                ? 2.8 + hSeed * 0.8 // garage / garden shed
-                : areaM2 < 210
-                  ? 6.2 + hSeed * 2.4 // 2-3 story Dutch/European house
-                  : 8.8 + hSeed * 4.5; // larger apartment / commercial block
-          }
+          // OpenMapTiles writes 5 m when nobody recorded a height, so treat that as unknown
+          const heightKnown = rawH > 1.5 && rawH !== 5;
 
           const holes = poly.holes.map((h) => ringToLatLon(h, extent)).filter((h) => h.length >= 3);
           buildings.push({
             outer,
             holes,
-            heightM,
+            heightM: heightKnown ? rawH : 0,
+            heightKnown,
+            colour: feat.properties.colour || '',
             minHeightM: minH,
             areaM2,
             centerLat: cLat,
@@ -284,7 +300,8 @@ export async function fetchWorldVectorTiles(route, onProgress) {
         const cls = p.class || '';
         const subcls = p.subclass || '';
         const brunnel = p.brunnel || '';
-        if (cls === 'rail' || cls === 'ferry' || brunnel === 'tunnel') continue;
+        if (cls === 'ferry' || brunnel === 'tunnel') continue;
+        const isRail = cls === 'rail' || cls === 'transit';
 
         const widthM =
           cls === 'motorway' || cls === 'trunk'
@@ -312,8 +329,11 @@ export async function fetchWorldVectorTiles(route, onProgress) {
           for (let k = 0; k < line.length; k++) {
             coords.push(tileXYToLatLon(tx + line[k].x / extent, ty + line[k].y / extent, z));
           }
-          const mid = coords[Math.floor(coords.length / 2)];
-          if (minDistToRouteM(mid[0], mid[1]) > 820) continue;
+          if (!coords.some((c, k) => (k % 3 === 0 || k === coords.length - 1) && minDistToRouteM(c[0], c[1]) < 820)) continue;
+          if (isRail) {
+            rails.push({ coords, brunnel });
+            continue;
+          }
           roads.push({ coords, cls, subcls, brunnel, widthM, isPaved, surface: p.surface || '' });
         }
       }
@@ -330,7 +350,13 @@ export async function fetchWorldVectorTiles(route, onProgress) {
           const outer = ringToLatLon(poly.outer, extent);
           if (outer.length < 3) continue;
           const holes = poly.holes.map((h) => ringToLatLon(h, extent)).filter((h) => h.length >= 3);
-          waterPolys.push({ outer, holes });
+          // Mark edges created by tile clipping, so no river bank is drawn across open water
+          const edge = (la, lo) => {
+            const ex = lonToTileX(lo, z) - tx;
+            const ey = latToTileY(la, z) - ty;
+            return ex <= 1e-4 || ey <= 1e-4 || ex >= 1 - 1e-4 || ey >= 1 - 1e-4;
+          };
+          waterPolys.push({ outer, holes, clipped: outer.map(([la, lo]) => edge(la, lo)) });
         }
       }
     }
@@ -347,8 +373,7 @@ export async function fetchWorldVectorTiles(route, onProgress) {
         for (const line of feat.loadGeometry()) {
           if (line.length < 2) continue;
           const coords = line.map((pt) => tileXYToLatLon(tx + pt.x / extent, ty + pt.y / extent, z));
-          const mid = coords[Math.floor(coords.length / 2)];
-          if (minDistToRouteM(mid[0], mid[1]) > 850) continue;
+          if (!coords.some((c) => minDistToRouteM(c[0], c[1]) < 850)) continue;
           waterways.push({ coords, cls, widthM });
         }
       }
@@ -391,6 +416,26 @@ export async function fetchWorldVectorTiles(route, onProgress) {
     }
   }
 
+  // Named places, used for landmark labels
+  for (const { tx, ty, buf } of buffers) {
+    if (!buf) continue;
+    try {
+      const layer = new VectorTile(new PbfReader(buf)).layers.poi;
+      if (!layer) continue;
+      for (let i = 0; i < layer.length; i++) {
+        const f = layer.feature(i);
+        const name = f.properties['name:nl'] || f.properties.name;
+        if (f.type !== 1 || !name) continue;
+        const q = f.loadGeometry()[0][0];
+        const [lat, lon] = tileXYToLatLon(tx + q.x / f.extent, ty + q.y / f.extent, z);
+        if (minDistToRouteM(lat, lon) > 800) continue;
+        pois.push({ lat, lon, name, cls: f.properties.class || '', sub: f.properties.subclass || '', rank: Number(f.properties.rank) || 99 });
+      }
+    } catch {
+      /* tile without readable places */
+    }
+  }
+
   // Prioritize closest buildings to the route so rider corridor is 100% complete at locked 60fps
   buildings.sort((a, b) => a.distToRouteM - b.distToRouteM);
   const cappedBuildings = buildings.slice(0, 8500);
@@ -404,5 +449,7 @@ export async function fetchWorldVectorTiles(route, onProgress) {
     woodPolys,
     parkPolys,
     urbanPolys,
+    rails,
+    pois,
   };
 }

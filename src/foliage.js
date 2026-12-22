@@ -70,14 +70,24 @@ function mergeBufferGeometries(geoms) {
   return out;
 }
 
-export function createBarkTexture() {
+export function createBarkTexture(pale = false) {
   const c = document.createElement('canvas');
   c.width = 256;
   c.height = 256;
   const ctx = c.getContext('2d');
 
-  ctx.fillStyle = '#4e3f33';
+  ctx.fillStyle = pale ? '#cfccc2' : '#4e3f33';
   ctx.fillRect(0, 0, 256, 256);
+  if (pale) {
+    for (let i = 0; i < 70; i++) {
+      ctx.fillStyle = `rgba(38, 34, 30, ${0.35 + seeded(i * 5) * 0.5})`;
+      ctx.fillRect(seeded(i * 3) * 256, seeded(i * 7) * 256, 10 + seeded(i * 11) * 46, 2 + seeded(i * 13) * 5);
+    }
+    const birch = new THREE.CanvasTexture(c);
+    birch.colorSpace = THREE.SRGBColorSpace;
+    birch.wrapS = birch.wrapT = THREE.RepeatWrapping;
+    return birch;
+  }
 
   // Deep vertical bark fissures & ridges
   for (let i = 0; i < 380; i++) {
@@ -129,8 +139,8 @@ export function createBroadleafBoughTexture() {
     ctx.stroke();
   }
 
-  // 280 layered individual botanical leaves (shaded inner -> sunlit outer tips)
-  const totalLeaves = 280;
+  // Layered individual botanical leaves (shaded inner -> sunlit outer tips)
+  const totalLeaves = 620;
   for (let i = 0; i < totalLeaves; i++) {
     const layerT = i / totalLeaves; // 0 = deep shaded interior, 1 = sunlit outer leaves
     const r1 = seeded(i * 5 + 1);
@@ -140,23 +150,23 @@ export function createBroadleafBoughTexture() {
 
     // Organic irregular bough silhouette (airy openings so sky filters through!)
     const clusterIdx = i % 4;
-    const cxOff = [-72, 68, -22, 26][clusterIdx];
-    const cyOff = [-38, -26, -88, 34][clusterIdx];
+    const cxOff = [-62, 62, -20, 24][clusterIdx];
+    const cyOff = [-20, -8, -64, 58][clusterIdx];
 
     const rad = Math.pow(r1, 0.58) * 145;
     const theta = r2 * Math.PI * 2;
     const lx = size * 0.5 + cxOff + Math.cos(theta) * rad;
     const ly = size * 0.5 + cyOff + Math.sin(theta) * rad * 0.88;
 
-    const leafLen = 20 + r3 * 18;
+    const leafLen = 19 + r3 * 15;
     const leafWid = leafLen * (0.44 + r4 * 0.16);
     const rot = theta + (r3 - 0.5) * 1.3;
 
     // Realistic chlorophyll palette: deep olive interior -> lush mid green -> warm sunlit leaf tips
     const shade = 0.52 + layerT * 0.54 + (r4 - 0.5) * 0.14;
-    const red = Math.min(255, Math.round((74 + layerT * 34) * shade));
-    const grn = Math.min(255, Math.round((112 + layerT * 38) * shade));
-    const blu = Math.min(255, Math.round((48 + layerT * 12) * shade));
+    const red = Math.min(255, Math.round((84 + layerT * 40) * shade));
+    const grn = Math.min(255, Math.round((118 + layerT * 40) * shade));
+    const blu = Math.min(255, Math.round((44 + layerT * 12) * shade));
 
     ctx.save();
     ctx.translate(lx, ly);
@@ -202,21 +212,21 @@ export function createPineBoughTexture() {
   ctx.lineTo(size * 0.5, size * 0.22);
   ctx.stroke();
 
-  // 340 radiating needle fascicles
-  for (let i = 0; i < 340; i++) {
-    const t = i / 340;
+  // Radiating needle fascicles
+  for (let i = 0; i < 1100; i++) {
+    const t = i / 1100;
     const r1 = seeded(i * 7 + 1);
     const r2 = seeded(i * 7 + 2);
     const r3 = seeded(i * 7 + 3);
 
-    const cx = size * 0.5 + (r1 - 0.5) * 240;
-    const cy = size * 0.52 + (r2 - 0.5) * 220;
+    const cx = size * 0.5 + (r1 - 0.5) * 420;
+    const cy = size * 0.52 + (r2 - 0.5) * 420;
     if (Math.hypot(cx - size * 0.5, cy - size * 0.5) > 215) continue;
 
     const shade = 0.48 + t * 0.55;
-    const r = Math.round(46 * shade);
-    const g = Math.round(86 * shade);
-    const b = Math.round(54 * shade);
+    const r = Math.round(66 * shade);
+    const g = Math.round(102 * shade);
+    const b = Math.round(60 * shade);
 
     ctx.strokeStyle = `rgb(${r}, ${g}, ${b})`;
     ctx.lineWidth = 2.1;
@@ -258,9 +268,9 @@ export function createVergeTuftTexture() {
 
     const dry = r2 > 0.72;
     const shade = 0.58 + (i / 85) * 0.45;
-    const cr = Math.round((dry ? 138 : 82) * shade);
-    const cg = Math.round((dry ? 124 : 114) * shade);
-    const cb = Math.round((dry ? 72 : 52) * shade);
+    const cr = Math.round((dry ? 168 : 112) * shade);
+    const cg = Math.round((dry ? 156 : 142) * shade);
+    const cb = Math.round((dry ? 96 : 64) * shade);
 
     ctx.strokeStyle = `rgb(${cr}, ${cg}, ${cb})`;
     ctx.lineWidth = 2.4 + (1 - r3) * 1.8;
@@ -290,149 +300,141 @@ function makeBranchSegment(x0, y0, z0, x1, y1, z1, r0, r1, radialSegs = 6) {
   return g;
 }
 
-function makeBoughCard(cx, cy, cz, size, rx, ry, rz, crownCenter, crownRadius) {
-  const g = new THREE.PlaneGeometry(size, size, 1, 1);
-  const euler = new THREE.Euler(rx, ry, rz);
-  const mat = new THREE.Matrix4().makeRotationFromEuler(euler);
-  mat.setPosition(cx, cy, cz);
-  g.applyMatrix4(mat);
+// Tree habits, in metres. Blobs are [x, y, z, radius, squash] volumes that together form the crown.
+const SPECIES = {
+  oak: { h: 12, trunk: 0.34, clear: 2.6, blobs: [[0, 7.2, 0, 3.4, 0.85], [-2.3, 6.1, 0.9, 2.2, 0.85], [2.2, 6.4, 0.7, 2.2, 0.85], [0.4, 6.2, -2.3, 2.2, 0.85], [0.2, 9.6, 0.1, 2.3, 0.85]] },
+  linden: { h: 13, trunk: 0.27, clear: 2.5, blobs: [[0, 5.4, 0, 2.7, 0.9], [0, 7.8, 0, 2.7, 1], [0.1, 10.2, 0, 1.9, 1.2]] },
+  birch: { h: 12, trunk: 0.15, clear: 3, pale: true, blobs: [[0, 5.6, 0, 1.6, 1.1], [0.5, 7.6, 0.2, 1.6, 1.1], [-0.3, 9.6, -0.2, 1.2, 1.3]] },
+  poplar: { h: 19, trunk: 0.3, clear: 3.2, blobs: [[0, 5.6, 0, 1.7, 1.3], [0, 9, 0, 2, 1.4], [0, 13, 0, 1.75, 1.4], [0, 16.6, 0, 1.05, 1.7]] },
+  willow: { h: 4.6, trunk: 0.42, clear: 1.9, blobs: [[0, 3.1, 0, 1.45, 0.9], [0.1, 3.9, 0, 1.1, 0.75]] },
+  shrub: { h: 2, trunk: 0.05, clear: 0.1, blobs: [[0, 0.9, 0, 1, 0.9], [0.8, 0.7, 0.3, 0.75, 0.9], [-0.7, 0.75, -0.3, 0.8, 0.9]] },
+};
+export const TREE_HEIGHTS = { ...Object.fromEntries(Object.entries(SPECIES).map(([k, v]) => [k, v.h])), pine: 15, spruce: 17 };
 
-  // Spherize normals outward from tree crown center so sunlight & sky IBL shade the tree
-  // volumetrically without harsh flat-card dark edges!
-  const pos = g.attributes.position;
-  const norm = g.attributes.normal;
-  const ao = new Float32Array(pos.count);
-  const tmp = new THREE.Vector3();
-  const cardN = new THREE.Vector3();
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
 
-  for (let i = 0; i < pos.count; i++) {
-    tmp.set(pos.getX(i), pos.getY(i), pos.getZ(i));
-    cardN.set(norm.getX(i), norm.getY(i), norm.getZ(i));
-
-    const outDir = tmp.clone().sub(crownCenter);
-    const distRatio = Math.min(1.2, outDir.length() / Math.max(0.5, crownRadius));
-    outDir.y = Math.max(0.15, outDir.y + 0.55);
-    outDir.normalize().lerp(cardN, 0.18).normalize();
-
-    norm.setXYZ(i, outDir.x, outDir.y, outDir.z);
-    // Deep inner & lower boughs get natural self-occlusion; outer upper boughs catch bright sun
-    const heightBoost = THREE.MathUtils.clamp((tmp.y - (crownCenter.y - crownRadius)) / (crownRadius * 2), 0, 1);
-    ao[i] = 0.54 + distRatio * 0.30 + heightBoost * 0.24;
+/** Leaf cards spread over the surface of the crown volumes, facing outwards. */
+function crownCards(blobs, density, size, seedBase) {
+  const cards = [];
+  const c = V(0, 0, 0);
+  let weight = 0;
+  for (const [x, y, z, r] of blobs) {
+    c.add(V(x, y, z).multiplyScalar(r));
+    weight += r;
   }
-  g.setAttribute('aAo', new THREE.BufferAttribute(ao, 1));
-  return g;
-}
-
-/**
- * Builds a realistic multi-limb European broadleaf tree (Oak / Linden / Plane):
- * Returns { woodGeo, foliageGeo }.
- */
-export function buildBroadleafTreePrototype() {
-  const woodParts = [];
-  // Tapered root flare + lower trunk + upper trunk
-  woodParts.push(makeBranchSegment(0, -0.1, 0, 0.04, 1.35, 0.02, 0.30, 0.21, 7));
-  woodParts.push(makeBranchSegment(0.04, 1.35, 0.02, 0.08, 2.75, -0.03, 0.21, 0.15, 7));
-
-  const limbTips = [
-    { x: -1.35, y: 4.5, z: 0.65 },
-    { x: 1.28, y: 4.7, z: 0.72 },
-    { x: 0.25, y: 5.0, z: -1.35 },
-    { x: -0.95, y: 5.2, z: -0.95 },
-    { x: 0.32, y: 6.1, z: 0.22 },
-  ];
-
-  for (let i = 0; i < limbTips.length; i++) {
-    const tip = limbTips[i];
-    const startY = 2.35 + (i % 2) * 0.4;
-    woodParts.push(makeBranchSegment(0.06, startY, -0.02, tip.x, tip.y, tip.z, 0.13, 0.055, 5));
-    // Sub-branch fork
-    const forkX = tip.x * 1.35 + (seeded(i * 13) - 0.5) * 0.8;
-    const forkZ = tip.z * 1.35 + (seeded(i * 17) - 0.5) * 0.8;
-    woodParts.push(makeBranchSegment(tip.x * 0.7, (startY + tip.y) * 0.5, tip.z * 0.7, forkX, tip.y + 0.85, forkZ, 0.07, 0.03, 4));
-  }
-
-  const crownCenter = new THREE.Vector3(0, 5.1, 0);
-  const crownRadius = 2.75;
-  const boughCards = [];
-
-  const subClusters = [
-    { x: -1.45, y: 4.4, z: 0.75, r: 1.65, n: 6 },
-    { x: 1.4, y: 4.6, z: 0.8, r: 1.65, n: 6 },
-    { x: 0.25, y: 4.8, z: -1.45, r: 1.6, n: 6 },
-    { x: -1.05, y: 5.1, z: -1.0, r: 1.55, n: 6 },
-    { x: 0.15, y: 6.25, z: 0.15, r: 1.85, n: 8 },
-    { x: 0.0, y: 4.9, z: 0.0, r: 1.75, n: 4 },
-  ];
-
-  let seedIdx = 1;
-  for (const cl of subClusters) {
-    for (let k = 0; k < cl.n; k++) {
-      seedIdx++;
-      const r1 = seeded(seedIdx * 3);
-      const r2 = seeded(seedIdx * 5);
-      const r3 = seeded(seedIdx * 7);
-      const ox = cl.x + (r1 - 0.5) * cl.r * 0.95;
-      const oy = cl.y + (r2 - 0.5) * cl.r * 0.75;
-      const oz = cl.z + (r3 - 0.5) * cl.r * 0.95;
-      const cardSize = 2.15 + r1 * 0.85;
-      const rx = (r2 - 0.5) * 1.15;
-      const ry = (k / cl.n) * Math.PI + r3 * 1.6;
-      const rz = (r1 - 0.5) * 0.65;
-      boughCards.push(makeBoughCard(ox, oy, oz, cardSize, rx, ry, rz, crownCenter, crownRadius));
-    }
-  }
-
-  return {
-    woodGeo: mergeBufferGeometries(woodParts),
-    foliageGeo: mergeBufferGeometries(boughCards),
-  };
-}
-
-/**
- * Builds an authentic European Scots Pine (Pinus sylvestris — Veluwe / Ardennes):
- * Tall slightly curved trunk bare on lower half, irregular spreading upper boughs.
- */
-export function buildScotsPinePrototype() {
-  const woodParts = [];
-  woodParts.push(makeBranchSegment(0, -0.1, 0, 0.08, 2.4, 0.04, 0.25, 0.19, 7));
-  woodParts.push(makeBranchSegment(0.08, 2.4, 0.04, -0.05, 5.0, 0.08, 0.19, 0.13, 6));
-  woodParts.push(makeBranchSegment(-0.05, 5.0, 0.08, 0.06, 7.3, -0.04, 0.13, 0.06, 5));
-
-  const boughTiers = [
-    { x: -1.3, y: 4.9, z: 0.5, sy: 4.5 },
-    { x: 1.25, y: 5.3, z: -0.6, sy: 4.8 },
-    { x: 0.4, y: 5.9, z: 1.25, sy: 5.4 },
-    { x: -0.85, y: 6.4, z: -1.05, sy: 5.9 },
-    { x: 0.95, y: 7.0, z: 0.45, sy: 6.5 },
-    { x: 0.05, y: 7.8, z: -0.05, sy: 7.1 },
-  ];
-
-  const crownCenter = new THREE.Vector3(0, 6.3, 0);
-  const crownRadius = 2.4;
-  const boughCards = [];
-  let s = 100;
-
-  for (const tier of boughTiers) {
-    woodParts.push(makeBranchSegment(0, tier.sy, 0, tier.x, tier.y, tier.z, 0.085, 0.03, 4));
-    for (let k = 0; k < 5; k++) {
+  c.divideScalar(weight);
+  const top = Math.max(...blobs.map((b) => b[1] + b[3] * b[4]));
+  const bottom = Math.min(...blobs.map((b) => b[1] - b[3] * b[4]));
+  let s = seedBase;
+  for (const [bx, by, bz, r, squash] of blobs) {
+    const n = Math.max(3, Math.round(density * r * r));
+    for (let k = 0; k < n; k++) {
       s++;
-      const r1 = seeded(s * 3);
-      const r2 = seeded(s * 7);
-      const r3 = seeded(s * 11);
-      const ox = tier.x + (r1 - 0.5) * 1.25;
-      const oy = tier.y + (r2 - 0.5) * 0.65;
-      const oz = tier.z + (r3 - 0.5) * 1.25;
-      const sz = 2.35 + r1 * 0.85;
-      boughCards.push(
-        makeBoughCard(ox, oy, oz, sz, 0.55 + (r2 - 0.5) * 0.8, (k / 5) * Math.PI + r3, (r1 - 0.5) * 0.5, crownCenter, crownRadius)
-      );
+      const u = 1 - (2 * (k + 0.5)) / n;
+      const phi = k * 2.399963 + seeded(s) * 0.6;
+      const ring = Math.sqrt(1 - u * u);
+      const dir = V(Math.cos(phi) * ring, u, Math.sin(phi) * ring);
+      const rr = r * (0.66 + 0.34 * seeded(s * 3 + 1));
+      const p = V(bx + dir.x * rr, by + dir.y * rr * squash, bz + dir.z * rr);
+      // Skip leaves buried deep inside a neighbouring volume
+      if (blobs.some(([ox, oy, oz, or, os]) => Math.hypot(p.x - ox, (p.y - oy) / os, p.z - oz) < or * 0.5)) continue;
+      const g = new THREE.PlaneGeometry(1, 1);
+      const sz = size * (0.8 + 0.45 * seeded(s * 7 + 2));
+      const look = dir.clone().add(V(seeded(s * 11) - 0.5, seeded(s * 13) - 0.3, seeded(s * 17) - 0.5).multiplyScalar(1.1)).normalize();
+      const q = new THREE.Quaternion().setFromUnitVectors(V(0, 0, 1), look);
+      q.multiply(new THREE.Quaternion().setFromAxisAngle(V(0, 0, 1), seeded(s * 19) * 6.283));
+      g.applyMatrix4(new THREE.Matrix4().compose(p, q, V(sz, sz, sz)));
+      const pos = g.attributes.position;
+      const nor = g.attributes.normal;
+      const ao = new Float32Array(4);
+      for (let i = 0; i < 4; i++) {
+        const v = V(pos.getX(i), pos.getY(i), pos.getZ(i));
+        const local = V(v.x - bx, (v.y - by) / squash, v.z - bz).normalize();
+        const whole = v.clone().sub(c).normalize();
+        const nn = local.multiplyScalar(0.62).add(whole.multiplyScalar(0.38));
+        nn.y += 0.12;
+        nn.normalize();
+        nor.setXYZ(i, nn.x, nn.y, nn.z);
+        const high = (v.y - bottom) / (top - bottom);
+        ao[i] = 0.62 + 0.42 * THREE.MathUtils.clamp(high, 0, 1) + 0.12 * (seeded(s * 23) - 0.5);
+      }
+      g.setAttribute('aAo', new THREE.BufferAttribute(ao, 1));
+      cards.push(g);
     }
   }
+  return cards;
+}
 
-  return {
-    woodGeo: mergeBufferGeometries(woodParts),
-    foliageGeo: mergeBufferGeometries(boughCards),
-  };
+/** Returns { woodGeo, foliageGeo } for one species; `detail` 1 is close-up, 0 is for the distance. */
+export function buildTreePrototype(kind, detail) {
+  if (kind === 'pine') return buildScotsPine(detail);
+  if (kind === 'spruce') return buildSpruce(detail);
+  const sp = SPECIES[kind];
+  const sides = detail ? 8 : 5;
+  const wood = [];
+  const t = sp.trunk;
+  const crownY = sp.blobs[0][1];
+  wood.push(makeBranchSegment(0, -0.2, 0, 0.02, 0.5, 0.01, t * 1.5, t * 1.02, sides));
+  wood.push(makeBranchSegment(0.02, 0.5, 0.01, 0.06, sp.clear, -0.03, t * 1.02, t * 0.8, sides));
+  wood.push(makeBranchSegment(0.06, sp.clear, -0.03, 0, Math.max(crownY, sp.clear + 0.3), 0, t * 0.8, t * 0.42, sides));
+  if (detail) {
+    for (const [x, y, z, r] of sp.blobs) {
+      wood.push(makeBranchSegment(0.04, Math.min(y - r * 0.4, sp.clear + (y - sp.clear) * 0.45), 0, x, y, z, t * 0.42, t * 0.12, 5));
+      for (let k = 0; k < 3; k++) {
+        const a = k * 2.1 + x;
+        wood.push(makeBranchSegment(x * 0.7, y - r * 0.25, z * 0.7, x + Math.cos(a) * r * 0.7, y + r * 0.3, z + Math.sin(a) * r * 0.7, t * 0.2, t * 0.05, 4));
+      }
+    }
+  }
+  const small = kind === 'willow' || kind === 'shrub';
+  const cards = crownCards(sp.blobs, detail ? (small ? 26 : 9.5) : small ? 9 : 2.6, detail ? (small ? 0.85 : 1.5) : small ? 1.4 : 2.9, kind.length * 101);
+  return { woodGeo: mergeBufferGeometries(wood), foliageGeo: mergeBufferGeometries(cards) };
+}
+
+function buildScotsPine(detail) {
+  const wood = [
+    makeBranchSegment(0, -0.2, 0, 0.1, 5, 0.05, 0.27, 0.2, detail ? 8 : 5),
+    makeBranchSegment(0.1, 5, 0.05, -0.05, 10, 0.1, 0.2, 0.14, detail ? 7 : 5),
+    makeBranchSegment(-0.05, 10, 0.1, 0.05, 14, 0, 0.14, 0.05, 5),
+  ];
+  const blobs = [[-1.5, 9.4, 0.6, 1.4, 0.55], [1.6, 10.2, -0.6, 1.5, 0.55], [0.3, 11.3, 1.4, 1.4, 0.55], [-0.9, 12.2, -1, 1.5, 0.6], [0.4, 13.7, 0.1, 1.5, 0.7]];
+  if (detail) for (const [x, y, z] of blobs) wood.push(makeBranchSegment(0, y - 1, 0, x, y, z, 0.09, 0.03, 4));
+  return { woodGeo: mergeBufferGeometries(wood), foliageGeo: mergeBufferGeometries(crownCards(blobs, detail ? 17 : 5, detail ? 1.35 : 2.3, 901)) };
+}
+
+function buildSpruce(detail) {
+  const wood = [makeBranchSegment(0, -0.2, 0, 0, 16.4, 0, 0.26, 0.03, detail ? 7 : 5)];
+  const cards = [];
+  const tiers = detail ? 15 : 7;
+  let s = 700;
+  for (let i = 0; i < tiers; i++) {
+    const f = i / (tiers - 1);
+    const y = 1.7 + f * 14;
+    const r = 3.1 * (1 - f) ** 0.85 + 0.35;
+    const n = Math.max(3, Math.round((detail ? 9 : 5) * (1 - f * 0.6)));
+    for (let k = 0; k < n; k++) {
+      s++;
+      const a = (k / n) * Math.PI * 2 + i * 0.7 + seeded(s) * 0.4;
+      const len = r * (0.85 + 0.3 * seeded(s * 3));
+      const g = new THREE.PlaneGeometry(len * 0.95, len * 1.25);
+      g.translate(0, len * 0.55, 0);
+      g.rotateX(Math.PI / 2 + 0.42);
+      g.rotateY(-a + Math.PI / 2);
+      g.translate(0, y, 0);
+      const pos = g.attributes.position;
+      const nor = g.attributes.normal;
+      const ao = new Float32Array(4);
+      for (let v = 0; v < 4; v++) {
+        const d = Math.hypot(pos.getX(v), pos.getZ(v)) / Math.max(0.3, r);
+        const nn = V(pos.getX(v), 0.6 * r + 0.3, pos.getZ(v)).normalize();
+        nor.setXYZ(v, nn.x, nn.y, nn.z);
+        ao[v] = 0.45 + 0.5 * Math.min(1.1, d) + 0.12 * f;
+      }
+      g.setAttribute('aAo', new THREE.BufferAttribute(ao, 1));
+      cards.push(g);
+    }
+  }
+  return { woodGeo: mergeBufferGeometries(wood), foliageGeo: mergeBufferGeometries(cards) };
 }
 
 /**
@@ -450,7 +452,7 @@ export function buildVergeTuftPrototype() {
     const p = g.attributes.position;
     for (let i = 0; i < n.count; i++) {
       n.setXYZ(i, 0, 1, 0);
-      ao[i] = p.getY(i) < 0.1 ? 0.55 : 1.05;
+      ao[i] = p.getY(i) < 0.1 ? 0.72 : 1.12;
     }
     g.setAttribute('aAo', new THREE.BufferAttribute(ao, 1));
     parts.push(g);

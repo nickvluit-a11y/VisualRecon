@@ -6,37 +6,17 @@ import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 
 import { SURFACE_CATEGORIES } from './recon.js';
-import {
-  lonToTileX,
-  latToTileY,
-  isInsideNetherlandsInterior,
-  loadTileBatchImages,
-} from './terrain.js';
+import { lonToTileX, latToTileY, isInsideNetherlandsInterior, loadTileBatchImages } from './terrain.js';
 import { createGravelCyclist } from './cyclist.js';
-import {
-  createBarkTexture,
-  createBroadleafBoughTexture,
-  createPineBoughTexture,
-  createVergeTuftTexture,
-  buildBroadleafTreePrototype,
-  buildScotsPinePrototype,
-  buildVergeTuftPrototype,
-} from './foliage.js';
+import { BagStreamer, BuildingField } from './buildings.js';
+import { buildParkedCars } from './cars.js';
+import { buildWindmill, LandmarkLabels } from './landmarks.js';
+import { GLSL_BUMP_HELPER } from './materials.js';
+import { Occupancy } from './occupancy.js';
+import { Vegetation } from './vegetation.js';
+import { Bridges, buildRails, buildWater, densify, roundCorners } from './waterways.js';
 
-// Reusable GLSL screen-space derivative bump-normal perturbation (Mikkelsen surface gradient)
-const GLSL_BUMP_HELPER = `
-  vec3 perturbNormalFromBump(vec3 surfNorm, vec3 viewPos, float heightVal, float strength) {
-    vec3 dpdx = dFdx(viewPos);
-    vec3 dpdy = dFdy(viewPos);
-    float dhdx = dFdx(heightVal);
-    float dhdy = dFdy(heightVal);
-    vec3 r1 = cross(dpdy, surfNorm);
-    vec3 r2 = cross(surfNorm, dpdx);
-    float det = dot(dpdx, r1);
-    vec3 grad = sign(det) * (dhdx * r1 + dhdy * r2);
-    return normalize(abs(det) * surfNorm - grad * strength);
-  }
-`;
+const fract = (x) => x - Math.floor(x);
 
 export class GravelReconScene {
   constructor(canvas, callbacks = {}) {
@@ -46,6 +26,7 @@ export class GravelReconScene {
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: true,
+      stencil: true,
       powerPreference: 'high-performance',
     });
 
@@ -54,10 +35,12 @@ export class GravelReconScene {
     const gpuStr = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '') : '';
     this.isSoftwareWebGL = /SwiftShader|llvmpipe|Software/i.test(gpuStr);
 
-    this.renderer.setPixelRatio(this.isSoftwareWebGL ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    // Phones get the same world with fewer blades of grass and far trees
+    this.isPhone = window.matchMedia('(pointer: coarse)').matches && Math.min(window.innerWidth, window.innerHeight) < 600;
+    this.renderer.setPixelRatio(this.isSoftwareWebGL ? 1 : Math.min(window.devicePixelRatio || 1, this.isPhone ? 1.5 : 2));
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.shadowMap.enabled = !this.isSoftwareWebGL;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.02;
 
@@ -89,20 +72,10 @@ export class GravelReconScene {
     this._rebuildSkyEnvironmentIBL();
     this._setupPostProcessing();
 
-    // Pre-build reusable high-detail botanical textures & prototypes once
-    this.botanicalAssets = {
-      barkTex: createBarkTexture(),
-      broadleafTex: createBroadleafBoughTexture(),
-      pineTex: createPineBoughTexture(),
-      tuftTex: createVergeTuftTexture(),
-      broadleafProto: buildBroadleafTreePrototype(),
-      pineProto: buildScotsPinePrototype(),
-      tuftProto: buildVergeTuftPrototype(),
-    };
-    const maxAniso = Math.min(8, this.renderer.capabilities.getMaxAnisotropy?.() || 4);
-    this.botanicalAssets.broadleafTex.anisotropy = maxAniso;
-    this.botanicalAssets.pineTex.anisotropy = maxAniso;
-    this.botanicalAssets.tuftTex.anisotropy = maxAniso;
+    this.uTime = { value: 0 };
+    this.vegetation = new Vegetation({ software: this.isSoftwareWebGL, phone: this.isPhone, uTime: this.uTime });
+    this.scene.add(this.vegetation.group);
+    this.labels = new LandmarkLabels(canvas.parentElement);
 
     this.worldGroup = new THREE.Group();
     this.scene.add(this.worldGroup);
@@ -116,7 +89,6 @@ export class GravelReconScene {
     this.terrain = null;
     this.route = null;
     this.recon = null;
-    this.buildingWallMesh = null;
 
     this.visualStyle = 'daylight';
     this.cameraMode = 'chase';
@@ -136,9 +108,8 @@ export class GravelReconScene {
     this.downPtr = { x: 0, y: 0 };
 
     this.raycaster = new THREE.Raycaster();
-    this.clock = new THREE.Clock();
+    this.lastTickMs = performance.now();
     this.activeRenderUntil = performance.now() + 4500;
-    this.lastFrameRenderMs = 0;
 
     this._bindEvents();
     this._animate = this._animate.bind(this);
@@ -225,7 +196,7 @@ export class GravelReconScene {
     this.skyUniforms = {
       uZenith: { value: new THREE.Color(0x3772ba) },
       uHorizon: { value: new THREE.Color(0xcfe0ef) },
-      uGround: { value: new THREE.Color(0x50594e) },
+      uGround: { value: new THREE.Color(0x93a08c) },
       uSunDir: { value: new THREE.Vector3(-0.55, 0.58, -0.46).normalize() },
       uSunColor: { value: new THREE.Color(0xfff4de) },
     };
@@ -250,7 +221,7 @@ export class GravelReconScene {
       if (this.envRT) this.envRT.dispose();
       this.envRT = nextRT;
       this.scene.environment = nextRT.texture;
-      this.scene.environmentIntensity = this.visualStyle === 'xray' ? 0.35 : 0.82;
+      this.scene.environmentIntensity = this.visualStyle === 'xray' ? 0.35 : 0.62;
       envSky.geometry.dispose();
       envSky.material.dispose();
     } catch {
@@ -259,11 +230,11 @@ export class GravelReconScene {
   }
 
   _setupLights() {
-    this.hemiLight = new THREE.HemisphereLight(0xdceeff, 0x5c584e, 0.68);
+    this.hemiLight = new THREE.HemisphereLight(0xf1f0ea, 0x6b6250, 0.45);
     this.scene.add(this.hemiLight);
 
     this.sunOffset = new THREE.Vector3(-135, 145, -105);
-    this.sunLight = new THREE.DirectionalLight(0xfff5e4, 2.05);
+    this.sunLight = new THREE.DirectionalLight(0xfff1da, 2.9);
     this.sunLight.position.copy(this.sunOffset);
     this.sunLight.castShadow = !this.isSoftwareWebGL;
     this.sunLight.shadow.mapSize.width = 2048;
@@ -293,12 +264,31 @@ export class GravelReconScene {
     try {
       const w = window.innerWidth;
       const h = window.innerHeight;
-      const composer = new EffectComposer(this.renderer);
+      const pr = this.renderer.getPixelRatio();
+      // The canvas' own antialiasing does not apply to post-processing, so ask for it here:
+      // without `samples`, every roof line and leaf shows staircase edges.
+      const target = new THREE.WebGLRenderTarget(w * pr, h * pr, {
+        type: THREE.HalfFloatType,
+        samples: 4,
+        stencilBuffer: true,
+      });
+      const composer = new EffectComposer(this.renderer, target);
       composer.addPass(new RenderPass(this.scene, this.camera));
 
       const gtaoPass = new GTAOPass(this.scene, this.camera, w, h);
       gtaoPass.output = GTAOPass.OUTPUT.Default;
       gtaoPass.blendIntensity = 0.82;
+      // The occlusion pre-pass ignores leaf cut-outs and would draw grey squares around every tree
+      const hideLinesAndPoints = gtaoPass._overrideVisibility.bind(gtaoPass);
+      gtaoPass._overrideVisibility = () => {
+        hideLinesAndPoints();
+        this.scene.traverse((o) => {
+          if (o.userData.noAO && o.visible) {
+            o.visible = false;
+            gtaoPass._visibilityCache.push(o);
+          }
+        });
+      };
       gtaoPass.updateGtaoMaterial({
         radius: 0.65,
         distanceExponent: 1.4,
@@ -308,7 +298,10 @@ export class GravelReconScene {
         distanceFallOff: 1.0,
       });
       composer.addPass(gtaoPass);
-      composer.addPass(new OutputPass());
+      const output = new OutputPass();
+      // Soft leaf edges leave partial alpha behind; without this the page shows through as a white halo
+      output.material.fragmentShader = output.material.fragmentShader.replace(/}\s*$/, 'gl_FragColor.a = 1.0;\n}');
+      composer.addPass(output);
 
       this.gtaoPass = gtaoPass;
       this.composer = composer;
@@ -393,6 +386,8 @@ export class GravelReconScene {
     }
   }
 
+  groundY = (x, z) => (this.terrain.worldXZToElevation(x, z) - this.terrain.minEle) * this.exag;
+
   loadWorld(route, terrain, recon) {
     this._clearWorld();
     this.worldGeneration++;
@@ -417,25 +412,62 @@ export class GravelReconScene {
     this.xrayTex.colorSpace = THREE.SRGBColorSpace;
     this.xrayTex.anisotropy = maxAniso;
 
+    // [lat, lon] -> [x, z] in metres
+    this.project = ([la, lo]) => {
+      const { u, v } = terrain.latLonToUV(la, lo);
+      return [(u - 0.5) * terrain.widthM, (v - 0.5) * terrain.depthM];
+    };
+    this.routeWorld = route.points.map((p) => this.project([p.lat, p.lon]));
+    this.roadLines = (recon.roads || []).map((r) => {
+      const pts = r.coords.map(this.project);
+      const xs = pts.map((p) => p[0]);
+      const zs = pts.map((p) => p[1]);
+      return { pts, x0: Math.min(...xs), x1: Math.max(...xs), z0: Math.min(...zs), z1: Math.max(...zs) };
+    });
+    this.bridges = new Bridges(recon.roads || [], this.project, this.groundY);
+    this._buildOccupancy();
+
     this._buildOrthoTerrainMesh();
-    this._buildWaterBodies();
+    this.worldGroup.add(
+      buildWater({ recon, project: this.project, groundY: this.groundY, occ: this.occ, terrain, uTime: this.uTime })
+    );
     this._build3DStreetNetwork();
+    const decks = this.bridges.buildStructures((r) => (r.isPaved ? this._sidewalkWidth(r) : 0.2));
+    if (decks) this.worldGroup.add(decks);
+    const rails = buildRails({ rails: recon.rails, project: this.project, groundY: this.groundY, occ: this.occ });
+    if (rails) this.worldGroup.add(rails);
     this._buildRouteSurfaceAndGuide();
-    this._buildReal3DBuildings();
+    this._buildLandmarks();
+
+    this.buildings = new BuildingField({ terrain, exag: this.exag, maxBuildings: this.isSoftwareWebGL ? 2500 : 8500 });
+    this.buildings.load(
+      recon.buildings || [],
+      this.windmills.map((m) => ({ x: m.position.x, z: m.position.z, r: 8 }))
+    );
+    this.scene.add(this.buildings.group);
+    const mid = route.points[Math.floor(route.points.length / 2)];
+    this.bag = isInsideNetherlandsInterior(mid.lat, mid.lon)
+      ? new BagStreamer(this.buildings, terrain, () => this.wakeRender(0.6))
+      : null;
+
     this._buildRoadsideMarkersAndGates();
-    this._buildPrecisionVegetationAndStreetscape();
+    this._buildStreetLife();
+    this.vegetation.plant({
+      recon, terrain, project: this.project, groundY: this.groundY, occ: this.occ,
+      routeAt: (u) => this._routeAt(u), totalM: route.totalDistM,
+    });
 
     this.cyclist = createGravelCyclist();
     this.worldGroup.add(this.cyclist.mesh);
 
     this.applyVisualStyle(this.visualStyle);
+    this.progressU = 0;
     this.setProgressIndex(0);
     this.setCameraMode('chase', true);
   }
 
   _clearWorld() {
     this.hotspotBeacons = [];
-    this.buildingWallMesh = null;
     this.lastHdCenterKey = '';
 
     while (this.hdTilesGroup.children.length > 0) {
@@ -447,36 +479,25 @@ export class GravelReconScene {
     }
     this.hdTileCache.clear();
 
-    const sharedMaps = new Set([
-      this.botanicalAssets?.barkTex,
-      this.botanicalAssets?.broadleafTex,
-      this.botanicalAssets?.pineTex,
-      this.botanicalAssets?.tuftTex,
-    ]);
-    const sharedGeoms = new Set([
-      this.botanicalAssets?.broadleafProto?.woodGeo,
-      this.botanicalAssets?.broadleafProto?.foliageGeo,
-      this.botanicalAssets?.pineProto?.woodGeo,
-      this.botanicalAssets?.pineProto?.foliageGeo,
-      this.botanicalAssets?.tuftProto,
-    ]);
+    this.bag?.dispose();
+    this.bag = null;
+    if (this.buildings) {
+      this.scene.remove(this.buildings.group);
+      this.buildings.dispose();
+      this.buildings = null;
+    }
+    this.vegetation.clear();
 
     while (this.worldGroup.children.length > 0) {
       const obj = this.worldGroup.children[0];
       this.worldGroup.remove(obj);
-      obj.traverse?.((c) => {
-        if (c.geometry && !sharedGeoms.has(c.geometry)) {
-          c.geometry.dispose?.();
+      obj.traverse((c) => {
+        c.geometry?.dispose();
+        for (const m of [].concat(c.material || [])) {
+          if (m.map !== this.orthoTex && m.map !== this.xrayTex) m.map?.dispose();
+          m.dispose();
         }
-        const disposeMat = (m) => {
-          if (!m) return;
-          if (m.map && !sharedMaps.has(m.map) && m.map !== this.orthoTex && m.map !== this.xrayTex) {
-            m.map.dispose?.();
-          }
-          m.dispose?.();
-        };
-        if (Array.isArray(c.material)) c.material.forEach(disposeMat);
-        else disposeMat(c.material);
+        if (c.isInstancedMesh) c.dispose();
       });
     }
     this.orthoTex?.dispose?.();
@@ -636,6 +657,12 @@ export class GravelReconScene {
     if (toFetch.length > 0) {
       loadTileBatchImages('ortho', z, toFetch, tryPdok).then((loadedArr) => {
         if (gen !== this.worldGeneration || !this.terrain) return;
+        // Forget tiles that failed, so they are tried again on the next pass
+        const got = new Set(loadedArr.map((t) => `${z}/${t.tx}/${t.ty}`));
+        for (const [tx, ty] of toFetch) {
+          const key = `${z}/${tx}/${ty}`;
+          if (!got.has(key)) this.hdTileCache.delete(key);
+        }
         for (const { tx, ty, img } of loadedArr) {
           const key = `${z}/${tx}/${ty}`;
           const entry = this.hdTileCache.get(key);
@@ -649,7 +676,7 @@ export class GravelReconScene {
           tex.wrapT = THREE.ClampToEdgeWrapping;
           tex.anisotropy = Math.min(16, this.renderer.capabilities.getMaxAnisotropy?.() || 4);
 
-          const segs = 8;
+          const segs = z === 19 ? 20 : 32;
           const tileW = bounds.maxX - bounds.minX;
           const tileD = bounds.maxZ - bounds.minZ;
           const g = new THREE.PlaneGeometry(tileW, tileD, segs, segs);
@@ -718,155 +745,6 @@ export class GravelReconScene {
   }
 
   /**
-   * Real Canals, Rivers, Ponds & Lakes with Sky-Reflecting Rippled Water Normal Relief.
-   */
-  _buildWaterBodies() {
-    if (!this.recon) return;
-
-    const waterMat = new THREE.MeshStandardMaterial({
-      color: 0x264857,
-      roughness: 0.11,
-      metalness: 0.18,
-      envMapIntensity: 1.35,
-      side: THREE.DoubleSide,
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-      polygonOffsetUnits: -2,
-    });
-
-    waterMat.onBeforeCompile = (shader) => {
-      shader.vertexShader = shader.vertexShader
-        .replace(
-          '#include <common>',
-          `#include <common>
-           varying vec3 vWaterWPos;`
-        )
-        .replace(
-          '#include <begin_vertex>',
-          `#include <begin_vertex>
-           vWaterWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`
-        );
-      shader.fragmentShader = shader.fragmentShader
-        .replace(
-          '#include <common>',
-          `#include <common>
-           varying vec3 vWaterWPos;
-           ${GLSL_BUMP_HELPER}`
-        )
-        .replace(
-          '#include <normal_fragment_maps>',
-          `#include <normal_fragment_maps>
-           float wWave = sin(vWaterWPos.x * 2.8 + vWaterWPos.z * 1.9) * 0.5
-                       + sin(vWaterWPos.x * 6.4 - vWaterWPos.z * 5.1) * 0.35
-                       + cos(vWaterWPos.z * 11.0 + vWaterWPos.x * 3.7) * 0.15;
-           normal = perturbNormalFromBump(normal, vViewPosition, wWave, 0.018);`
-        );
-    };
-
-    const polyPos = [];
-    const polyIdx = [];
-    let pVertOffset = 0;
-
-    for (const wp of this.recon.waterPolys || []) {
-      const outerPts = wp.outer.map(([la, lo]) => this.terrain.latLonToWorld(la, lo, this.exag));
-      if (outerPts.length < 3) continue;
-
-      const shapePts = outerPts.map((p) => new THREE.Vector2(p.x, -p.z));
-      if (THREE.ShapeUtils.isClockWise(shapePts)) shapePts.reverse();
-
-      const holePtsArr = [];
-      for (const h of wp.holes || []) {
-        const hw = h.map(([la, lo]) => {
-          const p = this.terrain.latLonToWorld(la, lo, this.exag);
-          return new THREE.Vector2(p.x, -p.z);
-        });
-        if (hw.length >= 3) {
-          if (!THREE.ShapeUtils.isClockWise(hw)) hw.reverse();
-          holePtsArr.push(hw);
-        }
-      }
-
-      let tris;
-      try {
-        tris = THREE.ShapeUtils.triangulateShape(shapePts, holePtsArr);
-      } catch {
-        continue;
-      }
-      if (!tris.length) continue;
-
-      const all2d = [...shapePts];
-      for (const h of holePtsArr) all2d.push(...h);
-
-      for (const v2 of all2d) {
-        const wx = v2.x;
-        const wz = -v2.y;
-        const wy = (this.terrain.worldXZToElevation(wx, wz) - this.terrain.minEle) * this.exag + 0.045;
-        polyPos.push(wx, wy, wz);
-      }
-      for (const [a, b, c] of tris) {
-        polyIdx.push(pVertOffset + a, pVertOffset + b, pVertOffset + c);
-      }
-      pVertOffset += all2d.length;
-      if (pVertOffset > 80000) break;
-    }
-
-    if (polyPos.length > 0) {
-      const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.Float32BufferAttribute(polyPos, 3));
-      g.setIndex(polyIdx);
-      g.computeVertexNormals();
-      const m = new THREE.Mesh(g, waterMat);
-      m.receiveShadow = true;
-      this.worldGroup.add(m);
-    }
-
-    const rPos = [];
-    const rIdx = [];
-    let rVert = 0;
-    for (const item of this.recon.waterways || []) {
-      const pts = item.coords;
-      if (!pts || pts.length < 2) continue;
-      const hw = (item.widthM || 4.0) * 0.5;
-      const wPts = pts.map(([la, lo]) => this.terrain.latLonToWorld(la, lo, this.exag));
-
-      for (let i = 0; i < wPts.length; i++) {
-        const cur = wPts[i];
-        const prev = wPts[Math.max(0, i - 1)];
-        const next = wPts[Math.min(wPts.length - 1, i + 1)];
-        let nx = -(next.z - prev.z);
-        let nz = next.x - prev.x;
-        const l = Math.hypot(nx, nz) || 1;
-        nx /= l;
-        nz /= l;
-        rPos.push(
-          cur.x - nx * hw,
-          cur.y + 0.045,
-          cur.z - nz * hw,
-          cur.x + nx * hw,
-          cur.y + 0.045,
-          cur.z + nz * hw
-        );
-        if (i < wPts.length - 1) {
-          const b = rVert + i * 2;
-          rIdx.push(b, b + 1, b + 2, b + 1, b + 3, b + 2);
-        }
-      }
-      rVert += wPts.length * 2;
-      if (rVert > 65000) break;
-    }
-
-    if (rPos.length > 0) {
-      const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.Float32BufferAttribute(rPos, 3));
-      g.setIndex(rIdx);
-      g.computeVertexNormals();
-      const m = new THREE.Mesh(g, waterMat);
-      m.receiveShadow = true;
-      this.worldGroup.add(m);
-    }
-  }
-
-  /**
    * Full 3D Street, Raised Concrete Curb (Stoeprand), Tiled Dutch Sidewalk (Stoep),
    * Brick Klinkers & Red Cycleway (Fietspad) Network:
    * Builds a 6-vertex 3D street cross-section so 30x30cm grey Dutch concrete sidewalks reach cleanly
@@ -879,12 +757,13 @@ export class GravelReconScene {
     const pos = [];
     const uvs = []; // x: -2..+2 (-2..-1 left stoep, -1..+1 carriageway, +1..+2 right stoep), y: meters along
     const kinds = []; // 0=main asphalt w/ dashes, 1=Dutch brick klinkers residential, 2=red Dutch cycleway, 3=service asphalt
-    const idx = [];
+    const idx = []; // carriageway
+    const sideIdx = []; // curbs and sidewalks
     let vBase = 0;
 
     for (const r of roads) {
-      if (!r.isPaved || !r.coords || r.coords.length < 2) continue;
-      if (r.cls === 'path' && r.subcls !== 'cycleway') continue;
+      if (!r.coords || r.coords.length < 2) continue;
+      if (!r.bridge && (!r.isPaved || (r.cls === 'path' && r.subcls !== 'cycleway'))) continue;
 
       const isCycle = r.subcls === 'cycleway';
       const isMain = ['motorway', 'trunk', 'primary', 'secondary', 'tertiary'].includes(r.cls);
@@ -893,27 +772,18 @@ export class GravelReconScene {
 
       const hw = (r.widthM || 5.0) * 0.5;
       const hasSidewalk = isResidentialStreet || r.cls === 'secondary' || r.cls === 'tertiary';
-      const stoepW = hasSidewalk ? 3.8 : 0.35;
+      const stoepW = this._sidewalkWidth(r);
 
-      const denseWorld = [];
-      for (let i = 0; i < r.coords.length - 1; i++) {
-        const a = this.terrain.latLonToWorld(r.coords[i][0], r.coords[i][1], this.exag);
-        const b = this.terrain.latLonToWorld(r.coords[i + 1][0], r.coords[i + 1][1], this.exag);
-        if (i === 0) denseWorld.push(a);
-        const segL = Math.hypot(b.x - a.x, b.z - a.z);
-        const subs = Math.min(18, Math.max(1, Math.ceil(segL / 14)));
-        for (let s = 1; s <= subs; s++) {
-          const t = s / subs;
-          const wx = a.x + (b.x - a.x) * t;
-          const wz = a.z + (b.z - a.z) * t;
-          const wy = (this.terrain.worldXZToElevation(wx, wz) - this.terrain.minEle) * this.exag;
-          denseWorld.push({ x: wx, y: wy, z: wz });
-        }
-      }
+      const plan = r.bridge ? densify(r.bridge.pts, 2) : densify(roundCorners(r.coords.map(this.project), isMain ? 9 : 5), 9);
+      let run = 0;
+      const denseWorld = plan.map((p, i) => {
+        if (i) run += Math.hypot(p[0] - plan[i - 1][0], p[1] - plan[i - 1][1]);
+        return { x: p[0], y: r.bridge ? this.bridges.deckY(r.bridge, run, p[0], p[1]) + 0.03 : this.groundY(p[0], p[1]), z: p[1] };
+      });
       if (denseWorld.length < 2) continue;
 
       let dist = 0;
-      const roadY = isCycle ? 0.082 : 0.068;
+      const roadY = isCycle ? 0.082 : isMain ? 0.09 : 0.068;
       const curbTopY = hasSidewalk ? roadY + 0.105 : roadY + 0.015;
       const stoepOuterY = hasSidewalk ? roadY + 0.04 : roadY;
 
@@ -944,7 +814,7 @@ export class GravelReconScene {
         if (i < denseWorld.length - 1) {
           const b = vBase + i * 6;
           for (let c = 0; c < 5; c++) {
-            idx.push(b + c, b + c + 1, b + c + 6, b + c + 1, b + c + 7, b + c + 6);
+            (c === 2 ? idx : sideIdx).push(b + c, b + c + 1, b + c + 6, b + c + 1, b + c + 7, b + c + 6);
           }
         }
       }
@@ -958,8 +828,10 @@ export class GravelReconScene {
     g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
     g.setAttribute('aStUv', new THREE.Float32BufferAttribute(uvs, 2));
     g.setAttribute('aStKind', new THREE.Float32BufferAttribute(kinds, 1));
-    g.setIndex(idx);
+    g.setIndex(idx.concat(sideIdx));
     g.computeVertexNormals();
+    g.addGroup(0, idx.length, 0);
+    g.addGroup(idx.length, sideIdx.length, 1);
 
     const stMat = new THREE.MeshStandardMaterial({
       roughness: 0.84,
@@ -969,7 +841,7 @@ export class GravelReconScene {
       side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: -2,
-      polygonOffsetUnits: -2,
+      polygonOffsetUnits: -4,
     });
 
     stMat.onBeforeCompile = (shader) => {
@@ -1068,14 +940,14 @@ export class GravelReconScene {
            } else if (cd <= 1.055) {
              // RAISED CONCRETE CURB STONE (Stoeprand, +11cm bevel with 1.0m block joints!)
              float curbJoint = 1.0 - smoothstep(0.0, 0.035, fract(al / 1.0));
-             col = mix(vec3(0.60, 0.59, 0.57) * (0.94 + grain * 0.12), vec3(0.32, 0.31, 0.30), curbJoint * 0.65);
+             col = mix(vec3(0.44, 0.43, 0.40) * (0.94 + grain * 0.12), vec3(0.32, 0.31, 0.30), curbJoint * 0.65);
              pStRough = 0.84;
              pStBump = (1.0 - curbJoint) * 0.7 + grain * 0.2;
            } else {
              // 30x30cm DUTCH CONCRETE SIDEWALK PAVING TILES (Stoeptegels) reaching under building fronts!
-             float stoepM = (cd - 1.055) * 3.8;
+             float stoepM = (cd - 1.055) * 2.6;
              float fadeTile = 1.0 - smoothstep(28.0, 65.0, vStCamDist);
-             vec3 tileBase = vec3(0.51, 0.51, 0.49) * (0.94 + macroVar * 0.10);
+             vec3 tileBase = vec3(0.36, 0.35, 0.325) * (0.94 + macroVar * 0.10);
              if (fadeTile > 0.01) {
                float tx = fract(stoepM / 0.30);
                float ty = fract(al / 0.30);
@@ -1092,8 +964,15 @@ export class GravelReconScene {
              pStRough = 0.88;
            }
 
+           float edgeFade = 1.0 - smoothstep(1.82, 2.0, cd);
+           if (vStKind > 1.5 && cd > 1.0) {
+             // Cycle paths and service roads have no sidewalk: just a worn edge fading into the grass
+             col = mix(vec3(0.20, 0.19, 0.15), vec3(0.14, 0.15, 0.08), smoothstep(1.03, 1.7, cd)) * (0.8 + grain * 0.4);
+             pStBump = 0.0;
+             edgeFade = 1.0 - smoothstep(1.1, 1.95, cd + (grain - 0.5) * 0.5);
+           }
            diffuseColor.rgb = col;
-           diffuseColor.a = (1.0 - smoothstep(1.82, 2.0, cd)) * 0.96;`
+           diffuseColor.a = edgeFade;`
         )
         .replace(
           '#include <roughnessmap_fragment>',
@@ -1109,7 +988,15 @@ export class GravelReconScene {
         );
     };
 
-    const stMesh = new THREE.Mesh(g, stMat);
+    // Roads mark their pixels first and sidewalks skip those, so no curb runs across a junction
+    const sideMat = stMat.clone();
+    sideMat.onBeforeCompile = stMat.onBeforeCompile;
+    Object.assign(stMat, { stencilWrite: true, stencilRef: 1, stencilZPass: THREE.ReplaceStencilOp });
+    Object.assign(sideMat, { stencilWrite: true, stencilRef: 1, stencilFunc: THREE.NotEqualStencilFunc });
+    stMat.transparent = false;
+
+    const stMesh = new THREE.Mesh(g, [stMat, sideMat]);
+    stMesh.renderOrder = 1;
     stMesh.receiveShadow = true;
     this.streetMesh = stMesh;
     this.worldGroup.add(stMesh);
@@ -1160,7 +1047,8 @@ export class GravelReconScene {
       const groundR =
         (this.terrain.worldXZToElevation(pt.x + nx * halfRoadW, pt.z + nz * halfRoadW) - this.terrain.minEle) *
         this.exag;
-      const centerY = Math.max(pt.y, (groundL + groundR) * 0.5) + 0.105;
+      const deck = this.bridges.heightAt(pt.x, pt.z, -nz, nx);
+      const centerY = Math.max(pt.y, (groundL + groundR) * 0.5, deck ?? -Infinity) + (deck === null ? 0.105 : 0.14);
 
       const offsets = [-halfRoadW, -halfRoadW * 0.55, halfRoadW * 0.55, halfRoadW];
       const heights = [
@@ -1331,609 +1219,6 @@ export class GravelReconScene {
     this.roadMesh.receiveShadow = true;
     this.roadMesh.renderOrder = 2;
     this.worldGroup.add(this.roadMesh);
-  }
-
-  /**
-   * Photorealistic Real-Footprint 3D Architecture:
-   * - Exact polygon footprints with +26cm 3D roof eave overhangs & brick chimneys.
-   * - Per-pixel normal-mapped running-bond brickwork, recessed 14cm window reveals, protruding stone sills,
-   *   soldier-course brick lintels, zinc rainwater downpipes, sheer interior curtains/blinds,
-   *   and low-roughness sky-reflecting architectural glass!
-   */
-  _buildReal3DBuildings() {
-    this.nearWallGrid = new Map();
-    const rawBuildings = this.recon?.buildings || [];
-    const buildings = this.isSoftwareWebGL ? rawBuildings.slice(0, 2200) : rawBuildings;
-    if (!buildings.length) return;
-
-    const wallPos = [];
-    const wallNorm = [];
-    const wallUv = [];
-    const wallMeta = [];
-
-    const roofPos = [];
-    const roofNorm = [];
-    const roofCol = [];
-    let currentNearRoute = false;
-
-    const addWallQuad = (ax, az, bx, bz, y0, y1, eaveH, seed, isChimney = 0) => {
-      const dx = bx - ax;
-      const dz = bz - az;
-      const segLen = Math.hypot(dx, dz);
-      if (segLen < 0.2 || y1 - y0 < 0.35) return;
-      const nx = -dz / segLen;
-      const nz = dx / segLen;
-      const h = y1 - y0;
-
-      if (currentNearRoute && isChimney === 0) {
-        const cell = 12;
-        const gx0 = Math.floor(Math.min(ax, bx) / cell);
-        const gx1 = Math.floor(Math.max(ax, bx) / cell);
-        const gz0 = Math.floor(Math.min(az, bz) / cell);
-        const gz1 = Math.floor(Math.max(az, bz) / cell);
-        const seg = { ax, az, bx, bz, yTop: y1 };
-        for (let gz = gz0; gz <= gz1; gz++) {
-          for (let gx = gx0; gx <= gx1; gx++) {
-            const k = `${gx}:${gz}`;
-            let arr = this.nearWallGrid.get(k);
-            if (!arr) {
-              arr = [];
-              this.nearWallGrid.set(k, arr);
-            }
-            arr.push(seg);
-          }
-        }
-      }
-
-      wallPos.push(ax, y0, az, bx, y0, bz, bx, y1, bz, ax, y0, az, bx, y1, bz, ax, y1, az);
-      for (let k = 0; k < 6; k++) {
-        wallNorm.push(nx, 0, nz);
-        wallMeta.push(segLen, eaveH, seed, isChimney);
-      }
-      wallUv.push(0, 0, segLen, 0, segLen, h, 0, 0, segLen, h, 0, h);
-    };
-
-    const addWallTri = (ax, ay, az, bx, by, bz, cx, cy, cz, eaveH, seed) => {
-      const ux = bx - ax, uy = by - ay, uz = bz - az;
-      const vx = cx - ax, vy = cy - ay, vz = cz - az;
-      let nx = uy * vz - uz * vy;
-      let ny = uz * vx - ux * vz;
-      let nz = ux * vy - uy * vx;
-      const l = Math.hypot(nx, ny, nz) || 1;
-      nx /= l; ny /= l; nz /= l;
-      const baseLen = Math.hypot(bx - ax, bz - az);
-      wallPos.push(ax, ay, az, bx, by, bz, cx, cy, cz);
-      for (let k = 0; k < 3; k++) {
-        wallNorm.push(nx, ny, nz);
-        wallMeta.push(baseLen, eaveH, seed, 1.0);
-      }
-      wallUv.push(0, eaveH, baseLen, eaveH, baseLen * 0.5, eaveH + (cy - ay));
-    };
-
-    const addRoofTri = (ax, ay, az, bx, by, bz, cx, cy, cz, r, g, b) => {
-      const ux = bx - ax, uy = by - ay, uz = bz - az;
-      const vx = cx - ax, vy = cy - ay, vz = cz - az;
-      let nx = uy * vz - uz * vy;
-      let ny = uz * vx - ux * vz;
-      let nz = ux * vy - uy * vx;
-      const l = Math.hypot(nx, ny, nz) || 1;
-      if (ny < 0) {
-        roofPos.push(ax, ay, az, cx, cy, cz, bx, by, bz);
-        nx = -nx; ny = -ny; nz = -nz;
-      } else {
-        roofPos.push(ax, ay, az, bx, by, bz, cx, cy, cz);
-      }
-      nx /= l; ny /= l; nz /= l;
-      for (let k = 0; k < 3; k++) {
-        roofNorm.push(nx, ny, nz);
-        roofCol.push(r, g, b);
-      }
-    };
-
-    for (let bi = 0; bi < buildings.length; bi++) {
-      const b = buildings[bi];
-      if (!b.outer || b.outer.length < 3) continue;
-      currentNearRoute = (b.distToRouteM ?? 0) < 38;
-
-      const worldOuter = b.outer.map(([la, lo]) => this.terrain.latLonToWorld(la, lo, this.exag));
-      let minBaseY = Infinity;
-      let maxBaseY = -Infinity;
-      for (const wp of worldOuter) {
-        if (wp.y < minBaseY) minBaseY = wp.y;
-        if (wp.y > maxBaseY) maxBaseY = wp.y;
-      }
-      const groundY = minBaseY - 0.15;
-      const rawH = Math.max(2.6, Math.min(75, b.heightM || 6.8));
-      const baseOffset = b.minHeightM > 0 ? b.minHeightM : 0;
-      const y0 = groundY + baseOffset;
-
-      const seed = fract(Math.sin(b.centerLat * 12989.8 + b.centerLon * 7823.3) * 43758.5453);
-
-      const orthoSample = this.terrain.sampleColorAtLatLon(b.centerLat, b.centerLon);
-      const isResidentialPitch = b.areaM2 >= 24 && b.areaM2 <= 240 && rawH >= 4.2 && rawH <= 12.2;
-      let rr = 0.28, rg = 0.28, rb = 0.30;
-
-      if (orthoSample.valid) {
-        const sr = orthoSample.r, sg = orthoSample.g, sb = orthoSample.b;
-        const lum = sr * 0.299 + sg * 0.587 + sb * 0.114;
-        if (sr > sg * 1.06 && sr > sb * 1.12) {
-          rr = 0.58 * 0.55 + sr * 0.45;
-          rg = 0.27 * 0.55 + sg * 0.45;
-          rb = 0.19 * 0.55 + sb * 0.45;
-        } else if (lum < 0.37) {
-          rr = 0.20 * 0.55 + sr * 0.45;
-          rg = 0.21 * 0.55 + sg * 0.45;
-          rb = 0.24 * 0.55 + sb * 0.45;
-        } else if (isResidentialPitch && seed < 0.54) {
-          rr = 0.47 * 0.52 + sr * 0.48;
-          rg = 0.26 * 0.52 + sg * 0.48;
-          rb = 0.20 * 0.52 + sb * 0.48;
-        } else {
-          const scale = lum > 0.58 ? 0.58 / lum : 1.0;
-          rr = sr * scale * 0.84;
-          rg = sg * scale * 0.84;
-          rb = sb * scale * 0.84;
-        }
-      } else {
-        const terracotta = seed > 0.42;
-        rr = terracotta ? 0.55 : 0.22;
-        rg = terracotta ? 0.27 : 0.23;
-        rb = terracotta ? 0.19 : 0.25;
-      }
-
-      const shapePts = worldOuter.map((p) => new THREE.Vector2(p.x, -p.z));
-      if (THREE.ShapeUtils.isClockWise(shapePts)) shapePts.reverse();
-
-      const holePtsArr = [];
-      for (const h of b.holes || []) {
-        const hw = h.map(([la, lo]) => {
-          const p = this.terrain.latLonToWorld(la, lo, this.exag);
-          return new THREE.Vector2(p.x, -p.z);
-        });
-        if (hw.length >= 3) {
-          if (!THREE.ShapeUtils.isClockWise(hw)) hw.reverse();
-          holePtsArr.push(hw);
-        }
-      }
-
-      let pitchedBuilt = false;
-      const canPitch =
-        holePtsArr.length === 0 &&
-        shapePts.length >= 4 &&
-        shapePts.length <= 6 &&
-        b.areaM2 >= 26 &&
-        b.areaM2 <= 235 &&
-        rawH >= 4.4 &&
-        rawH <= 11.8 &&
-        b.roofShape !== 'flat';
-
-      if (canPitch) {
-        let bestLen = 0;
-        let ux = 1, uz = 0;
-        for (let i = 0; i < shapePts.length; i++) {
-          const a = shapePts[i];
-          const c = shapePts[(i + 1) % shapePts.length];
-          const dx = c.x - a.x;
-          const dz = -c.y - -a.y;
-          const l = Math.hypot(dx, dz);
-          if (l > bestLen) {
-            bestLen = l;
-            ux = dx / l;
-            uz = dz / l;
-          }
-        }
-        const vx = -uz;
-        const vz = ux;
-
-        let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
-        for (const p of shapePts) {
-          const wx = p.x, wz = -p.y;
-          const pu = wx * ux + wz * uz;
-          const pv = wx * vx + wz * vz;
-          if (pu < minU) minU = pu;
-          if (pu > maxU) maxU = pu;
-          if (pv < minV) minV = pv;
-          if (pv > maxV) maxV = pv;
-        }
-        const obbLen = maxU - minU;
-        const obbWid = maxV - minV;
-        const rectFill = b.areaM2 / Math.max(1, obbLen * obbWid);
-
-        if (rectFill > 0.90 && obbWid >= 3.6 && obbWid <= 13.0 && obbLen / obbWid < 3.4) {
-          const pitchH = Math.min(2.75, Math.max(1.4, obbWid * 0.27));
-          const eaveH = Math.max(3.1, rawH - pitchH * 0.55);
-          const yEave = maxBaseY + eaveH;
-          const yRidge = yEave + pitchH;
-
-          for (let i = 0; i < shapePts.length; i++) {
-            const p1 = shapePts[i];
-            const p2 = shapePts[(i + 1) % shapePts.length];
-            addWallQuad(p1.x, -p1.y, p2.x, -p2.y, y0, yEave, yEave - y0, seed);
-          }
-
-          const midV = (minV + maxV) * 0.5;
-          const hipInset = seed > 0.50 ? Math.min(obbWid * 0.38, obbLen * 0.25) : 0.0;
-          const toXZ = (uVal, vVal) => [ux * uVal + vx * vVal, uz * uVal + vz * vVal];
-
-          // +24cm 3D Eave Overhang (dakoverstek) past brick walls for authentic architectural shadow line!
-          const ovU = hipInset > 0.05 ? 0.22 : 0.16;
-          const ovV = 0.24;
-          const yEaveDrop = yEave - 0.08;
-
-          const [c00x, c00z] = toXZ(minU - ovU, minV - ovV);
-          const [c10x, c10z] = toXZ(maxU + ovU, minV - ovV);
-          const [c11x, c11z] = toXZ(maxU + ovU, maxV + ovV);
-          const [c01x, c01z] = toXZ(minU - ovU, maxV + ovV);
-          const [r0x, r0z] = toXZ(minU + hipInset - (hipInset > 0.05 ? 0 : ovU), midV);
-          const [r1x, r1z] = toXZ(maxU - hipInset + (hipInset > 0.05 ? 0 : ovU), midV);
-
-          addRoofTri(c00x, yEaveDrop, c00z, c10x, yEaveDrop, c10z, r1x, yRidge, r1z, rr, rg, rb);
-          addRoofTri(c00x, yEaveDrop, c00z, r1x, yRidge, r1z, r0x, yRidge, r0z, rr, rg, rb);
-
-          addRoofTri(c11x, yEaveDrop, c11z, c01x, yEaveDrop, c01z, r0x, yRidge, r0z, rr * 0.93, rg * 0.93, rb * 0.93);
-          addRoofTri(c11x, yEaveDrop, c11z, r0x, yRidge, r0z, r1x, yRidge, r1z, rr * 0.93, rg * 0.93, rb * 0.93);
-
-          if (hipInset > 0.05) {
-            addRoofTri(c01x, yEaveDrop, c01z, c00x, yEaveDrop, c00z, r0x, yRidge, r0z, rr * 0.89, rg * 0.89, rb * 0.89);
-            addRoofTri(c10x, yEaveDrop, c10z, c11x, yEaveDrop, c11z, r1x, yRidge, r1z, rr * 0.89, rg * 0.89, rb * 0.89);
-          } else {
-            const [g00x, g00z] = toXZ(minU, minV);
-            const [g01x, g01z] = toXZ(minU, maxV);
-            const [g10x, g10z] = toXZ(maxU, minV);
-            const [g11x, g11z] = toXZ(maxU, maxV);
-            const [gr0x, gr0z] = toXZ(minU, midV);
-            const [gr1x, gr1z] = toXZ(maxU, midV);
-            addWallTri(g00x, yEave, g00z, g01x, yEave, g01z, gr0x, yRidge, gr0z, yEave - y0, seed);
-            addWallTri(g11x, yEave, g11z, g10x, yEave, g10z, gr1x, yRidge, gr1z, yEave - y0, seed);
-          }
-
-          // Brick roof chimney stack on ~45% of nearby residential houses
-          if (b.distToRouteM < 180 && fract(seed * 29.1) > 0.52) {
-            const chU = minU + obbLen * (0.28 + fract(seed * 11.7) * 0.44);
-            const chV = midV + (fract(seed * 5.3) - 0.5) * obbWid * 0.25;
-            const [chX, chZ] = toXZ(chU, chV);
-            const chS = 0.26;
-            const chTop = yRidge + 0.62;
-            const chBot = yRidge - 0.65;
-            addWallQuad(chX - chS, chZ - chS, chX + chS, chZ - chS, chBot, chTop, 1.2, seed, 1);
-            addWallQuad(chX + chS, chZ - chS, chX + chS, chZ + chS, chBot, chTop, 1.2, seed, 1);
-            addWallQuad(chX + chS, chZ + chS, chX - chS, chZ + chS, chBot, chTop, 1.2, seed, 1);
-            addWallQuad(chX - chS, chZ + chS, chX - chS, chZ - chS, chBot, chTop, 1.2, seed, 1);
-          }
-
-          pitchedBuilt = true;
-        }
-      }
-
-      if (!pitchedBuilt) {
-        const yTop = maxBaseY + rawH;
-        for (let i = 0; i < shapePts.length; i++) {
-          const p1 = shapePts[i];
-          const p2 = shapePts[(i + 1) % shapePts.length];
-          addWallQuad(p1.x, -p1.y, p2.x, -p2.y, y0, yTop, yTop - y0, seed);
-        }
-        for (const hole of holePtsArr) {
-          for (let i = 0; i < hole.length; i++) {
-            const p1 = hole[i];
-            const p2 = hole[(i + 1) % hole.length];
-            addWallQuad(p1.x, -p1.y, p2.x, -p2.y, y0, yTop, yTop - y0, seed);
-          }
-        }
-
-        let tris;
-        try {
-          tris = THREE.ShapeUtils.triangulateShape(shapePts, holePtsArr);
-        } catch {
-          tris = null;
-        }
-        if (tris && tris.length) {
-          const all2d = [...shapePts];
-          for (const h of holePtsArr) all2d.push(...h);
-          for (const [ia, ib, ic] of tris) {
-            const va = all2d[ia], vb = all2d[ib], vc = all2d[ic];
-            addRoofTri(va.x, yTop, -va.y, vb.x, yTop, -vb.y, vc.x, yTop, -vc.y, rr, rg, rb);
-          }
-        }
-      }
-
-      if (wallPos.length > 1_350_000) break;
-    }
-
-    // 1. Batched PBR Normal-Mapped Architectural Facade Mesh
-    if (wallPos.length > 0) {
-      const wg = new THREE.BufferGeometry();
-      wg.setAttribute('position', new THREE.Float32BufferAttribute(wallPos, 3));
-      wg.setAttribute('normal', new THREE.Float32BufferAttribute(wallNorm, 3));
-      wg.setAttribute('aWallUv', new THREE.Float32BufferAttribute(wallUv, 2));
-      wg.setAttribute('aWallMeta', new THREE.Float32BufferAttribute(wallMeta, 4));
-
-      const wallMat = new THREE.MeshStandardMaterial({
-        roughness: 0.85,
-        metalness: 0.05,
-        envMapIntensity: 1.1,
-        side: THREE.DoubleSide,
-      });
-
-      wallMat.onBeforeCompile = (shader) => {
-        shader.vertexShader = `
-          attribute vec2 aWallUv;
-          attribute vec4 aWallMeta;
-          varying vec2 vWallUv;
-          varying vec4 vWallMeta;
-          varying float vCamDist;
-        ${shader.vertexShader}`.replace(
-          '#include <begin_vertex>',
-          `#include <begin_vertex>
-           vWallUv = aWallUv;
-           vWallMeta = aWallMeta;
-           vec4 mvP = modelViewMatrix * vec4(transformed, 1.0);
-           vCamDist = -mvP.z;`
-        );
-
-        shader.fragmentShader = `
-          varying vec2 vWallUv;
-          varying vec4 vWallMeta;
-          varying float vCamDist;
-          float pWallRough;
-          float pWallMetal;
-          float pWallBump;
-
-          float bHash(vec2 p) {
-            return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
-          }
-          ${GLSL_BUMP_HELPER}
-        ${shader.fragmentShader}`
-          .replace(
-            '#include <color_fragment>',
-            `#include <color_fragment>
-             float uM = vWallUv.x;
-             float vM = vWallUv.y;
-             float wallLen = vWallMeta.x;
-             float wallH = vWallMeta.y;
-             float seed = vWallMeta.z;
-             float isGable = vWallMeta.w;
-
-             pWallRough = 0.88;
-             pWallMetal = 0.03;
-             pWallBump = 0.0;
-
-             // Authentic Dutch & Belgian masonry/plaster palette
-             vec3 brickRed    = vec3(0.49, 0.25, 0.19);
-             vec3 brickWarm   = vec3(0.37, 0.24, 0.20);
-             vec3 brickOchre  = vec3(0.61, 0.50, 0.37);
-             vec3 stuccoCream = vec3(0.81, 0.78, 0.72);
-             vec3 brickSlate  = vec3(0.28, 0.29, 0.31);
-
-             // Subtle per-rowhouse-unit brick shift every ~5.9m along long terraced blocks!
-             float unitIdx = floor(uM / 5.9);
-             float unitSeed = fract(seed + unitIdx * 0.271);
-
-             vec3 wallBase = unitSeed < 0.36 ? brickRed
-                           : unitSeed < 0.62 ? brickWarm
-                           : unitSeed < 0.79 ? brickOchre
-                           : unitSeed < 0.91 ? stuccoCream
-                           : brickSlate;
-
-             float detailFade = 1.0 - smoothstep(45.0, 105.0, vCamDist);
-             bool isMasonry = (unitSeed < 0.79 || unitSeed >= 0.91);
-             if (detailFade > 0.01 && isMasonry) {
-               float row = floor(vM / 0.068);
-               float brickX = uM / 0.215 + mod(row, 2.0) * 0.5;
-               float fx = fract(brickX);
-               float fy = fract(vM / 0.068);
-               float mortar = (1.0 - smoothstep(0.0, 0.10, fx)) + smoothstep(0.90, 1.0, fx)
-                            + (1.0 - smoothstep(0.0, 0.16, fy));
-               mortar = clamp(mortar, 0.0, 1.0);
-               float bTone = 0.88 + 0.24 * bHash(vec2(floor(brickX), row + floor(unitSeed * 97.0)));
-               vec3 mortarCol = unitSeed < 0.62 ? vec3(0.69, 0.66, 0.61) : vec3(0.58, 0.56, 0.53);
-               vec3 brickDetail = mix(wallBase * bTone, mortarCol, mortar * 0.44);
-               wallBase = mix(wallBase, brickDetail, detailFade);
-               pWallBump = (1.0 - mortar) * 0.55 * detailFade;
-             }
-
-             // Stone ground plinth (0..0.46m), under-eave shadow band, and ground contact AO
-             float plinth = 1.0 - smoothstep(0.42, 0.47, vM);
-             wallBase = mix(wallBase, vec3(0.36, 0.36, 0.35), plinth * 0.58);
-             if (plinth > 0.5) pWallBump += 0.25;
-
-             float groundAO = 0.62 + 0.38 * smoothstep(0.0, 1.65, vM);
-             float eaveShadow = isGable < 0.5 ? (0.66 + 0.34 * (1.0 - smoothstep(wallH - 0.52, wallH - 0.04, vM))) : 1.0;
-             // Dark fascia gutter bar right under roof eaves
-             float gutterTrim = isGable < 0.5 ? smoothstep(wallH - 0.13, wallH - 0.09, vM) : 0.0;
-
-             vec3 finalFacade = mix(wallBase * groundAO * eaveShadow, vec3(0.18, 0.20, 0.22), gutterTrim * 0.82);
-
-             if (wallH > 11.5 && isGable < 0.5) {
-               float slabBand = smoothstep(0.93, 0.97, fract(vM / 3.05));
-               finalFacade = mix(finalFacade, vec3(0.72, 0.71, 0.68), slabBand * 0.6);
-             }
-
-             // Zinc rainwater downpipe (regenpijp) at terraced rowhouse party-wall seams every 5.9m
-             if (isGable < 0.5 && wallLen > 6.5) {
-               float pipeDist = abs(fract(uM / 5.9) * 5.9 - 0.12);
-               if (pipeDist < 0.045) {
-                 float cyl = sqrt(max(0.0, 1.0 - pow(pipeDist / 0.045, 2.0)));
-                 finalFacade = mix(finalFacade, vec3(0.44, 0.47, 0.50) * (0.65 + 0.45 * cyl), 0.9);
-                 pWallRough = 0.34;
-                 pWallMetal = 0.72;
-                 pWallBump = 0.85 * cyl;
-               }
-             }
-
-             // Architectural Windows, Protruding Stone Sills, Deep Reveals, Curtains & Doors
-             if (isGable < 0.5 && wallH >= 3.5 && wallLen >= 2.1 && vM < wallH - 0.32 && vM > 0.06) {
-               float margin = 0.46;
-               float usableW = max(0.5, wallLen - 2.0 * margin);
-               float nBays = max(1.0, floor(usableW / 1.85 + 0.35));
-               float bayW = usableW / nBays;
-               float localX = uM - margin;
-
-               if (localX > 0.0 && localX < usableW) {
-                 float bayIdx = floor(localX / bayW);
-                 float bx = fract(localX / bayW);
-                 float storyH = 3.05;
-                 float storyIdx = floor(vM / storyH);
-                 float sy = fract(vM / storyH);
-
-                 bool isDoorBay = (storyIdx < 0.5) && (mod(bayIdx + floor(unitSeed * 7.0), 3.0) < 0.5) && (wallH < 12.0);
-
-                 if (isDoorBay) {
-                   if (bx > 0.23 && bx < 0.77 && sy > 0.02 && sy < 0.74) {
-                     float dFrame = 1.0 - (step(0.28, bx) * step(bx, 0.72) * step(0.03, sy) * step(sy, 0.70));
-                     // Classic Dutch lacquered canal-green, navy, or warm timber front door + glass transom!
-                     vec3 doorCol = unitSeed > 0.6 ? vec3(0.11, 0.21, 0.17)
-                                  : unitSeed > 0.3 ? vec3(0.14, 0.19, 0.26)
-                                  : vec3(0.28, 0.17, 0.12);
-                     bool isTransom = sy > 0.57 && sy < 0.68 && bx > 0.30 && bx < 0.70;
-                     vec3 innerDoor = isTransom ? vec3(0.22, 0.31, 0.38) : doorCol;
-                     finalFacade = mix(innerDoor, vec3(0.92, 0.91, 0.88), dFrame);
-                     pWallRough = isTransom ? 0.09 : (dFrame > 0.5 ? 0.45 : 0.38);
-                     pWallBump = dFrame > 0.5 ? 0.4 : -0.45;
-                   }
-                 } else {
-                   float wx0 = 0.19, wx1 = 0.81;
-                   float wy0 = storyIdx < 0.5 ? 0.23 : 0.27;
-                   float wy1 = 0.81;
-
-                   // Protruding natural stone window sill (waterslag) directly underneath window
-                   if (bx > wx0 - 0.03 && bx < wx1 + 0.03 && sy >= wy0 - 0.038 && sy <= wy0) {
-                     finalFacade = vec3(0.74, 0.73, 0.70) * groundAO;
-                     pWallRough = 0.72;
-                     pWallBump = 0.95;
-                   } else if (bx > wx0 && bx < wx1 && sy > wy0 && sy < wy1) {
-                     float nwx = (bx - wx0) / (wx1 - wx0);
-                     float nwy = (sy - wy0) / (wy1 - wy0);
-
-                     // Deep brick reveal shadow around outer window perimeter
-                     float revealShadow = smoothstep(0.0, 0.09, nwx) * smoothstep(0.0, 0.12, 1.0 - nwy);
-
-                     float outerFrame = 1.0 - (step(0.085, nwx) * step(nwx, 0.915) * step(0.075, nwy) * step(nwy, 0.925));
-                     float mullionV = 1.0 - smoothstep(0.0, 0.028, abs(nwx - 0.5));
-                     float transomH = 1.0 - smoothstep(0.0, 0.026, abs(nwy - 0.66));
-                     float frameMask = clamp(outerFrame + (mullionV + transomH) * 0.88, 0.0, 1.0);
-
-                     vec3 frameCol = (unitSeed > 0.80 ? vec3(0.18, 0.20, 0.22) : vec3(0.93, 0.92, 0.89)) * (0.72 + 0.28 * revealShadow);
-
-                     // Interior depth: sheer curtains / blinds + warm room depth + sky-reflecting low-roughness glass!
-                     float roomRand = bHash(vec2(bayIdx + floor(unitSeed * 31.0), storyIdx * 7.0));
-                     float blindHeight = 0.68 + fract(roomRand * 13.7) * 0.30;
-                     float sheerCurtain = (smoothstep(0.32, 0.08, nwx) + smoothstep(0.68, 0.92, nwx)) * (0.5 + 0.5 * sin(nwx * 38.0));
-
-                     vec3 deepInterior = mix(vec3(0.08, 0.11, 0.15), vec3(0.32, 0.27, 0.21), smoothstep(0.55, 0.98, roomRand));
-                     deepInterior = mix(deepInterior, vec3(0.66, 0.65, 0.62), clamp(sheerCurtain * 0.42, 0.0, 0.45));
-                     if (nwy > blindHeight && roomRand > 0.35) {
-                       deepInterior = mix(deepInterior, vec3(0.72, 0.70, 0.65), 0.55);
-                     }
-                     // Top sash interior shadow
-                     deepInterior *= (0.62 + 0.38 * (1.0 - nwy)) * (0.68 + 0.32 * revealShadow);
-
-                     finalFacade = mix(deepInterior, frameCol, frameMask);
-                     // Mirror-smooth glass panes reflect real sky IBL cubemap!
-                     pWallRough = mix(0.07, 0.42, frameMask);
-                     pWallMetal = mix(0.14, 0.04, frameMask);
-                     pWallBump = mix(-1.1, -0.25, frameMask);
-                   }
-                 }
-               }
-             }
-
-             diffuseColor.rgb = finalFacade;`
-          )
-          .replace(
-            '#include <roughnessmap_fragment>',
-            `#include <roughnessmap_fragment>
-             roughnessFactor = pWallRough;`
-          )
-          .replace(
-            '#include <metalnessmap_fragment>',
-            `#include <metalnessmap_fragment>
-             metalnessFactor = pWallMetal;`
-          )
-          .replace(
-            '#include <normal_fragment_maps>',
-            `#include <normal_fragment_maps>
-             if (vCamDist < 75.0) {
-               normal = perturbNormalFromBump(normal, vViewPosition, pWallBump, 0.032 * (1.0 - vCamDist / 75.0));
-             }`
-          );
-      };
-
-      const wallMesh = new THREE.Mesh(wg, wallMat);
-      wallMesh.castShadow = true;
-      wallMesh.receiveShadow = true;
-      this.buildingWallMesh = wallMesh;
-      this.worldGroup.add(wallMesh);
-    }
-
-    // 2. Batched Ceramic / Slate Roof Mesh with 3D S-Pan Tile Normal Relief
-    if (roofPos.length > 0) {
-      const rg = new THREE.BufferGeometry();
-      rg.setAttribute('position', new THREE.Float32BufferAttribute(roofPos, 3));
-      rg.setAttribute('normal', new THREE.Float32BufferAttribute(roofNorm, 3));
-      rg.setAttribute('color', new THREE.Float32BufferAttribute(roofCol, 3));
-
-      const roofMat = new THREE.MeshStandardMaterial({
-        vertexColors: true,
-        roughness: 0.64,
-        metalness: 0.05,
-        envMapIntensity: 0.85,
-        side: THREE.DoubleSide,
-      });
-
-      roofMat.onBeforeCompile = (shader) => {
-        shader.vertexShader = shader.vertexShader
-          .replace(
-            '#include <common>',
-            `#include <common>
-             varying vec3 vRoofWPos;
-             varying vec3 vRoofWNorm;
-             varying float vRoofCamDist;`
-          )
-          .replace(
-            '#include <begin_vertex>',
-            `#include <begin_vertex>
-             vRoofWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
-             vRoofWNorm = normalize(mat3(modelMatrix) * objectNormal);
-             vRoofCamDist = -(modelViewMatrix * vec4(transformed, 1.0)).z;`
-          );
-        shader.fragmentShader = shader.fragmentShader
-          .replace(
-            '#include <common>',
-            `#include <common>
-             varying vec3 vRoofWPos;
-             varying vec3 vRoofWNorm;
-             varying float vRoofCamDist;
-             float pRoofBump;
-             ${GLSL_BUMP_HELPER}`
-          )
-          .replace(
-            '#include <color_fragment>',
-            `#include <color_fragment>
-             pRoofBump = 0.0;
-             float isSloped = 1.0 - step(0.97, abs(vRoofWNorm.y));
-             if (isSloped > 0.5) {
-               // Interlocking Dutch ceramic S-pan roof tiles (32cm courses x 22cm wave)
-               float panWave = sin((vRoofWPos.x * vRoofWNorm.z - vRoofWPos.z * vRoofWNorm.x) * 28.0);
-               float courseStep = fract(vRoofWPos.y * 3.6);
-               float courseOverlap = smoothstep(0.0, 0.16, courseStep);
-               pRoofBump = panWave * 0.45 + courseOverlap * 0.55;
-               diffuseColor.rgb *= (0.92 + panWave * 0.05 + courseOverlap * 0.09);
-             }`
-          )
-          .replace(
-            '#include <normal_fragment_maps>',
-            `#include <normal_fragment_maps>
-             if (vRoofCamDist < 90.0 && pRoofBump != 0.0) {
-               normal = perturbNormalFromBump(normal, vViewPosition, pRoofBump, 0.028 * (1.0 - vRoofCamDist / 90.0));
-             }`
-          );
-      };
-
-      const roofMesh = new THREE.Mesh(rg, roofMat);
-      roofMesh.castShadow = true;
-      roofMesh.receiveShadow = true;
-      this.worldGroup.add(roofMesh);
-    }
   }
 
   /**
@@ -2111,516 +1396,155 @@ export class GravelReconScene {
     }
   }
 
-  /**
-   * High-Precision Botanical Trees, Forest Understory, Trailside Wild Grass/Heather Verges,
-   * Clipped Front-Garden Hedges, Parked European Cars & Street Lamps.
-   */
-  _buildPrecisionVegetationAndStreetscape() {
-    const G = 1024;
-    // Bitmask: 1=building, 2=road, 4=water, 8=wood/forest, 16=park, 32=urban
-    const mask = new Uint8Array(G * G);
-    const wM = this.terrain.widthM;
-    const dM = this.terrain.depthM;
-
-    const toGridX = (wx) => Math.max(0, Math.min(G - 1, Math.floor((wx / wM + 0.5) * G)));
-    const toGridY = (wz) => Math.max(0, Math.min(G - 1, Math.floor((wz / dM + 0.5) * G)));
-
-    const stampDisc = (gx, gy, rCells, bit) => {
-      const y0 = Math.max(0, gy - rCells);
-      const y1 = Math.min(G - 1, gy + rCells);
-      const x0 = Math.max(0, gx - rCells);
-      const x1 = Math.min(G - 1, gx + rCells);
-      for (let y = y0; y <= y1; y++) {
-        const row = y * G;
-        for (let x = x0; x <= x1; x++) {
-          mask[row + x] |= bit;
-        }
-      }
+  /** Registers everything that takes up space, so trees, grass and cars only go where they fit. */
+  _buildOccupancy() {
+    const occ = new Occupancy();
+    const { recon } = this;
+    const ring = (r) => r.map(this.project);
+    for (const b of recon.buildings || []) occ.addPolygon('building', ring(b.outer), (b.holes || []).map(ring));
+    const line = (coords, kind, half) => {
+      const p = coords.map(this.project);
+      for (let i = 1; i < p.length; i++) occ.addSegment(kind, p[i - 1][0], p[i - 1][1], p[i][0], p[i][1], half);
     };
-
-    const stampSegment = (x0, z0, x1, z1, marginM, bit) => {
-      const len = Math.hypot(x1 - x0, z1 - z0);
-      const steps = Math.max(1, Math.ceil(len / Math.max(2.5, wM / G)));
-      const rCells = Math.max(1, Math.ceil(marginM / (wM / G)));
-      for (let i = 0; i <= steps; i++) {
-        const t = i / steps;
-        stampDisc(toGridX(x0 + (x1 - x0) * t), toGridY(z0 + (z1 - z0) * t), rCells, bit);
-      }
-    };
-
-    const fillPolyBit = (coordsLatLon, bit) => {
-      if (!coordsLatLon || coordsLatLon.length < 3) return;
-      const pts = coordsLatLon.map(([la, lo]) => {
-        const w = this.terrain.latLonToWorld(la, lo, this.exag);
-        return [toGridX(w.x), toGridY(w.z)];
-      });
-      let minY = G - 1, maxY = 0;
-      for (const [, gy] of pts) {
-        if (gy < minY) minY = gy;
-        if (gy > maxY) maxY = gy;
-      }
-      minY = Math.max(0, minY);
-      maxY = Math.min(G - 1, maxY);
-      for (let y = minY; y <= maxY; y++) {
-        const xs = [];
-        for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
-          const [xi, yi] = pts[i];
-          const [xj, yj] = pts[j];
-          if ((yi <= y && yj > y) || (yj <= y && yi > y)) {
-            xs.push(xi + ((y - yi) / (yj - yi)) * (xj - xi));
-          }
-        }
-        xs.sort((a, b) => a - b);
-        const row = y * G;
-        for (let k = 0; k + 1 < xs.length; k += 2) {
-          const xStart = Math.max(0, Math.floor(xs[k]));
-          const xEnd = Math.min(G - 1, Math.ceil(xs[k + 1]));
-          for (let x = xStart; x <= xEnd; x++) mask[row + x] |= bit;
-        }
-      }
-    };
-
-    const bPadCells = Math.max(1, Math.ceil(3.4 / (wM / G)));
-    const uPadCells = Math.max(2, Math.ceil(28 / (wM / G)));
-    for (const b of this.recon?.buildings || []) {
-      let minGX = G - 1, maxGX = 0, minGY = G - 1, maxGY = 0;
-      for (const [la, lo] of b.outer) {
-        const w = this.terrain.latLonToWorld(la, lo, this.exag);
-        const gx = toGridX(w.x);
-        const gy = toGridY(w.z);
-        if (gx < minGX) minGX = gx;
-        if (gx > maxGX) maxGX = gx;
-        if (gy < minGY) minGY = gy;
-        if (gy > maxGY) maxGY = gy;
-      }
-      for (let y = Math.max(0, minGY - bPadCells); y <= Math.min(G - 1, maxGY + bPadCells); y++) {
-        const row = y * G;
-        for (let x = Math.max(0, minGX - bPadCells); x <= Math.min(G - 1, maxGX + bPadCells); x++) {
-          mask[row + x] |= 1;
-        }
-      }
-      stampDisc((minGX + maxGX) >> 1, (minGY + maxGY) >> 1, uPadCells, 32);
+    for (const r of recon.roads || []) {
+      line(r.coords, 'road', (r.widthM || 4) / 2);
+      if (r.isPaved && this._sidewalkWidth(r) > 1) line(r.coords, 'paved', r.widthM / 2 + this._sidewalkWidth(r) - 0.4);
     }
-
-    const totalM = this.route.totalDistM;
-    const rSteps = Math.min(3500, Math.ceil(totalM / 4));
-    let prevP = this.routeCurve.getPoint(0);
-    for (let i = 1; i <= rSteps; i++) {
-      const curP = this.routeCurve.getPoint(i / rSteps);
-      stampSegment(prevP.x, prevP.z, curP.x, curP.z, 4.8, 2);
-      prevP = curP;
+    for (const w of recon.waterways || []) line(w.coords, 'water', (w.widthM || 4) / 2);
+    for (const r of recon.rails || []) line(r.coords, 'rail', 1.8);
+    const step = Math.max(4, this.route.totalDistM / 4000);
+    let prev = this.routeCurve.getPoint(0);
+    for (let d = step; d <= this.route.totalDistM; d += step) {
+      const p = this.routeCurve.getPoint(d / this.route.totalDistM);
+      occ.addSegment('road', prev.x, prev.z, p.x, p.z, 1.7);
+      prev = p;
     }
-    for (const r of this.recon?.roads || []) {
-      const margin = (r.widthM || 4.5) * 0.5 + 2.8;
-      for (let i = 0; i < r.coords.length - 1; i++) {
-        const a = this.terrain.latLonToWorld(r.coords[i][0], r.coords[i][1], this.exag);
-        const b = this.terrain.latLonToWorld(r.coords[i + 1][0], r.coords[i + 1][1], this.exag);
-        stampSegment(a.x, a.z, b.x, b.z, margin, 2);
-      }
-    }
-
-    for (const wp of this.recon?.waterPolys || []) fillPolyBit(wp.outer, 4);
-    for (const ww of this.recon?.waterways || []) {
-      for (let i = 0; i < ww.coords.length - 1; i++) {
-        const a = this.terrain.latLonToWorld(ww.coords[i][0], ww.coords[i][1], this.exag);
-        const b = this.terrain.latLonToWorld(ww.coords[i + 1][0], ww.coords[i + 1][1], this.exag);
-        stampSegment(a.x, a.z, b.x, b.z, (ww.widthM || 4) * 0.5 + 2.0, 4);
-      }
-    }
-    for (const fp of this.recon?.woodPolys || []) fillPolyBit(fp.outer, 8);
-    for (const pp of this.recon?.parkPolys || []) fillPolyBit(pp.outer, 16);
-    for (const up of this.recon?.urbanPolys || []) fillPolyBit(up.outer, 32);
-
-    const broadleafTrees = [];
-    const coniferTrees = [];
-    const treeCellTaken = new Set();
-    const maxTrees = this.isSoftwareWebGL ? 950 : 4800;
-
-    const tryPlaceTree = (wx, wz, seed, source) => {
-      if (broadleafTrees.length + coniferTrees.length >= maxTrees) return;
-      const u = wx / wM + 0.5;
-      const v = wz / dM + 0.5;
-      if (u < 0.015 || u > 0.985 || v < 0.015 || v > 0.985) return;
-
-      const gx = toGridX(wx);
-      const gy = toGridY(wz);
-      const bits = mask[gy * G + gx];
-      if ((bits & (1 | 2 | 4)) !== 0) return;
-
-      const cellKey = `${Math.floor(wx / 4.6)}:${Math.floor(wz / 4.6)}`;
-      if (treeCellTaken.has(cellKey)) return;
-
-      const isWood = (bits & 8) !== 0;
-      const isPark = (bits & 16) !== 0;
-      const isUrban = (bits & 32) !== 0;
-      const lc = this.terrain.sampleLandcoverAtUV(u, v);
-      if (lc.isWater) return;
-
-      if (source === 'scatter') {
-        if (!isWood && !lc.isTreeCanopy) return;
-        if (isUrban && !isWood && !isPark && (lc.greenExcess < 0.024 || seed > 0.58)) return;
-      }
-
-      treeCellTaken.add(cellKey);
-      const wy = (this.terrain.worldXZToElevation(wx, wz) - this.terrain.minEle) * this.exag;
-      const scale = 0.82 + fract(seed * 17.31) * 0.58;
-
-      const allowConifer = source === 'osm_conifer' || (isWood && !isUrban && fract(seed * 43.7) < 0.42);
-      if (allowConifer) {
-        coniferTrees.push({ x: wx, y: wy, z: wz, scale });
-      } else {
-        broadleafTrees.push({ x: wx, y: wy, z: wz, scale: isUrban ? scale * 0.86 : scale });
-      }
-    };
-
-    // 1. Mapped OSM street & park trees + tree rows
-    for (let i = 0; i < (this.recon?.treeNodes?.length || 0); i++) {
-      const tn = this.recon.treeNodes[i];
-      const w = this.terrain.latLonToWorld(tn.lat, tn.lon, this.exag);
-      tryPlaceTree(w.x, w.z, fract(i * 0.371), tn.conifer ? 'osm_conifer' : 'osm_tree');
-    }
-    for (const row of this.recon?.treeRows || []) {
-      for (let i = 0; i < row.length - 1; i++) {
-        const a = this.terrain.latLonToWorld(row[i][0], row[i][1], this.exag);
-        const b = this.terrain.latLonToWorld(row[i + 1][0], row[i + 1][1], this.exag);
-        const segL = Math.hypot(b.x - a.x, b.z - a.z);
-        const nTrees = Math.max(1, Math.floor(segL / 8.5));
-        for (let k = 0; k <= nTrees; k++) {
-          const t = k / nTrees;
-          tryPlaceTree(a.x + (b.x - a.x) * t, a.z + (b.z - a.z) * t, fract(i * 0.29 + k * 0.17), 'osm_row');
-        }
-      }
-    }
-
-    // 2. Corridor ground-truth tree scatter (strictly inside real wood polygons or verified dark tree crowns!)
-    const corridorSamples = Math.min(9500, Math.max(2800, Math.round(totalM * 0.8)));
-    for (let i = 0; i < corridorSamples; i++) {
-      const s1 = fract(Math.sin((i + 1) * 12.9898) * 43758.5453);
-      const s2 = fract(Math.sin((i + 1) * 78.233) * 29432.1234);
-      const s3 = fract(Math.sin((i + 1) * 41.712) * 19283.4567);
-
-      const center = this.routeCurve.getPoint(s1);
-      const side = s2 < 0.5 ? -1 : 1;
-      const dist = 5.5 + Math.pow(s3, 1.35) * 250;
-      const ang = s2 * Math.PI * 2;
-      tryPlaceTree(center.x + Math.cos(ang) * dist * side, center.z + Math.sin(ang) * dist, s3, 'scatter');
-    }
-
-    const dummy = new THREE.Object3D();
-    const col = new THREE.Color();
-
-    const makeAlphaFoliageMat = (mapTex) => {
-      const m = new THREE.MeshStandardMaterial({
-        map: mapTex,
-        alphaTest: 0.38,
-        side: THREE.DoubleSide,
-        roughness: 0.8,
-        metalness: 0.0,
-        envMapIntensity: 0.75,
-      });
-      m.onBeforeCompile = (sh) => {
-        sh.vertexShader = `
-          attribute float aAo;
-          varying float vLeafAo;
-        ${sh.vertexShader}`.replace(
-          '#include <begin_vertex>',
-          `#include <begin_vertex>
-           vLeafAo = aAo;`
-        );
-        sh.fragmentShader = `
-          varying float vLeafAo;
-        ${sh.fragmentShader}`.replace(
-          '#include <color_fragment>',
-          `#include <color_fragment>
-           diffuseColor.rgb *= vLeafAo;`
-        );
-      };
-      return m;
-    };
-
-    const barkMat = new THREE.MeshStandardMaterial({
-      map: this.botanicalAssets.barkTex,
-      roughness: 0.92,
-      metalness: 0.0,
-    });
-    const pineBarkMat = new THREE.MeshStandardMaterial({
-      map: this.botanicalAssets.barkTex,
-      color: 0xb88464, // warm Scots-pine reddish bark tint
-      roughness: 0.9,
-    });
-
-    // Render Multi-Branch Botanical Broadleaf Trees
-    if (broadleafTrees.length > 0) {
-      const { woodGeo, foliageGeo } = this.botanicalAssets.broadleafProto;
-      const leafMat = makeAlphaFoliageMat(this.botanicalAssets.broadleafTex);
-      const n = broadleafTrees.length;
-
-      const mWood = new THREE.InstancedMesh(woodGeo, barkMat, n);
-      const mLeaves = new THREE.InstancedMesh(foliageGeo, leafMat, n);
-      mWood.castShadow = true;
-      mLeaves.castShadow = true;
-      mLeaves.receiveShadow = true;
-
-      const tints = [0xffffff, 0xeef5e4, 0xf5f0dc, 0xe6f0df, 0xf7f7e8];
-      broadleafTrees.forEach((t, i) => {
-        dummy.position.set(t.x, t.y, t.z);
-        dummy.scale.set(t.scale, t.scale * (0.94 + (i % 4) * 0.04), t.scale);
-        dummy.rotation.set(0, (i * 2.399) % (Math.PI * 2), 0);
-        dummy.updateMatrix();
-        mWood.setMatrixAt(i, dummy.matrix);
-        mLeaves.setMatrixAt(i, dummy.matrix);
-        mLeaves.setColorAt(i, col.setHex(tints[i % tints.length]));
-      });
-      this.worldGroup.add(mWood, mLeaves);
-    }
-
-    // Render Multi-Branch Botanical Scots Pines
-    if (coniferTrees.length > 0) {
-      const { woodGeo, foliageGeo } = this.botanicalAssets.pineProto;
-      const pineMat = makeAlphaFoliageMat(this.botanicalAssets.pineTex);
-      const n = coniferTrees.length;
-
-      const mWood = new THREE.InstancedMesh(woodGeo, pineBarkMat, n);
-      const mNeedles = new THREE.InstancedMesh(foliageGeo, pineMat, n);
-      mWood.castShadow = true;
-      mNeedles.castShadow = true;
-      mNeedles.receiveShadow = true;
-
-      coniferTrees.forEach((t, i) => {
-        dummy.position.set(t.x, t.y, t.z);
-        dummy.scale.set(t.scale, t.scale * (0.95 + (i % 3) * 0.05), t.scale);
-        dummy.rotation.set(0, (i * 1.91) % (Math.PI * 2), 0);
-        dummy.updateMatrix();
-        mWood.setMatrixAt(i, dummy.matrix);
-        mNeedles.setMatrixAt(i, dummy.matrix);
-        const s = 0.9 + (i % 4) * 0.05;
-        mNeedles.setColorAt(i, col.setRGB(s, s, s));
-      });
-      this.worldGroup.add(mWood, mNeedles);
-    }
-
-    // 3. Trailside Botanical Grass & Heather Verge Tufts ( strictly off paved urban streets & buildings!)
-    const tufts = [];
-    const maxTufts = this.isSoftwareWebGL ? 1100 : 2800;
-    const tuftTries = maxTufts * 3;
-    for (let i = 0; i < tuftTries && tufts.length < maxTufts; i++) {
-      const s1 = fract(Math.sin((i + 11) * 31.415) * 43758.54);
-      const s2 = fract(Math.sin((i + 11) * 73.19) * 19384.21);
-      const s3 = fract(Math.sin((i + 11) * 53.77) * 29481.77);
-
-      const rIdx = Math.min(this.route.points.length - 1, Math.round(s1 * (this.route.points.length - 1)));
-      // Only spawn wild grass/heather tufts along off-road sectors or open park verges!
-      const isOffroadPt = this.route.points[rIdx].surfaceCat !== 'paved';
-      if (!isOffroadPt && s3 > 0.25) continue;
-
-      const pt = this.routeCurve.getPoint(s1);
-      const tan = this.routeCurve.getTangent(s1);
-      let nx = -tan.z;
-      let nz = tan.x;
-      const l = Math.hypot(nx, nz) || 1;
-      nx /= l;
-      nz /= l;
-
-      const side = s2 < 0.5 ? -1 : 1;
-      const offset = (isOffroadPt ? 1.95 : 4.6) + Math.pow(s3, 1.8) * 13.0;
-      const tx = pt.x + nx * offset * side;
-      const tz = pt.z + nz * offset * side;
-
-      const gx = toGridX(tx);
-      const gy = toGridY(tz);
-      const bits = mask[gy * G + gx];
-      if ((bits & (1 | 4)) !== 0) continue; // never on buildings or water
-      if (!isOffroadPt && (bits & 2) !== 0) continue;
-
-      const ty = (this.terrain.worldXZToElevation(tx, tz) - this.terrain.minEle) * this.exag;
-      tufts.push({ x: tx, y: ty, z: tz, scale: 0.72 + s3 * 0.65, isHeath: (bits & 8) === 0 && s2 > 0.68 });
-    }
-
-    if (tufts.length > 0) {
-      const tuftMat = makeAlphaFoliageMat(this.botanicalAssets.tuftTex);
-      const mTufts = new THREE.InstancedMesh(this.botanicalAssets.tuftProto, tuftMat, tufts.length);
-      tufts.forEach((tf, i) => {
-        dummy.position.set(tf.x, tf.y - 0.03, tf.z);
-        dummy.scale.set(tf.scale, tf.scale, tf.scale);
-        dummy.rotation.set(0, (i * 1.73) % (Math.PI * 2), 0);
-        dummy.updateMatrix();
-        mTufts.setMatrixAt(i, dummy.matrix);
-        // Subtle Veluwe heather-violet or natural meadow-olive tinting
-        mTufts.setColorAt(i, tf.isHeath ? col.setHex(0xc9b4c4) : col.setHex(0xdfe8cf));
-      });
-      this.worldGroup.add(mTufts);
-    }
-
-    // 4. Urban Street Life: Realistic Parked European Cars & Slim Dutch Street Lamps
-    const lamps = [];
-    const lampTaken = new Set();
-    const parkedCars = [];
-    const carTaken = new Set();
-
-    for (const sl of this.recon?.streetLamps || []) {
-      const w = this.terrain.latLonToWorld(sl.lat, sl.lon, this.exag);
-      const k = `${Math.floor(w.x / 18)}:${Math.floor(w.z / 18)}`;
-      if (!lampTaken.has(k)) {
-        lampTaken.add(k);
-        lamps.push({ x: w.x, y: w.y, z: w.z, rotY: 0 });
-      }
-      if (lamps.length >= 600) break;
-    }
-
-    for (let d = 20; d < totalM - 20; d += 18) {
-      const u = d / totalM;
-      const idx = Math.min(this.route.points.length - 1, Math.round(u * (this.route.points.length - 1)));
-      const rPt = this.route.points[idx];
-      if (rPt.surfaceCat !== 'paved') continue;
-
-      const pt = this.routeCurve.getPoint(u);
-      const gx = toGridX(pt.x);
-      const gy = toGridY(pt.z);
-      if ((mask[gy * G + gx] & 32) === 0) continue; // urban zones only
-
-      const tan = this.routeCurve.getTangent(u);
-      let nx = -tan.z;
-      let nz = tan.x;
-      const l = Math.hypot(nx, nz) || 1;
-      nx /= l;
-      nz /= l;
-
-      // Street lamp every ~36m on curb
-      if (Math.round(d) % 36 < 18 && lamps.length < 700) {
-        const lx = pt.x + nx * 3.15;
-        const lz = pt.z + nz * 3.15;
-        if ((mask[toGridY(lz) * G + toGridX(lx)] & 1) === 0) {
-          const lk = `${Math.floor(lx / 22)}:${Math.floor(lz / 22)}`;
-          if (!lampTaken.has(lk)) {
-            lampTaken.add(lk);
-            const ly = (this.terrain.worldXZToElevation(lx, lz) - this.terrain.minEle) * this.exag;
-            lamps.push({ x: lx, y: ly + 0.12, z: lz, rotY: Math.atan2(-nx, -nz) });
-          }
-        }
-      }
-
-      // Parallel-parked European hatchback car every ~54m along residential streets (strictly clear of rider lane & walls!)
-      const hwTag = rPt.osmTags?.highway || '';
-      if (
-        ['residential', 'living_street', 'tertiary', 'unclassified', 'minor'].includes(hwTag) &&
-        fract(Math.sin(d * 19.3) * 43758.5) > 0.62 &&
-        parkedCars.length < 180
-      ) {
-        const side = fract(d * 0.13) > 0.5 ? 1 : -1;
-        const cx = pt.x + nx * 2.85 * side;
-        const cz = pt.z + nz * 2.85 * side;
-        // Ensure car bay doesn't overlap a building wall (+3.4m mask) or canal!
-        const cBits = mask[toGridY(cz) * G + toGridX(cx)];
-        if ((cBits & (1 | 4)) === 0) {
-          const ck = `${Math.floor(cx / 18)}:${Math.floor(cz / 18)}`;
-          if (!carTaken.has(ck)) {
-            carTaken.add(ck);
-            const cy = (this.terrain.worldXZToElevation(cx, cz) - this.terrain.minEle) * this.exag + 0.08;
-            parkedCars.push({ x: cx, y: cy, z: cz, rotY: Math.atan2(tan.x, tan.z) });
-          }
-        }
-      }
-    }
-
-    if (lamps.length > 0) {
-      const poleGeo = new THREE.CylinderGeometry(0.042, 0.064, 5.1, 7);
-      poleGeo.translate(0, 2.55, 0);
-      const armGeo = new THREE.BoxGeometry(0.055, 0.055, 0.92);
-      armGeo.translate(0, 5.08, 0.41);
-
-      const metalMat = new THREE.MeshStandardMaterial({
-        color: 0x4b5258,
-        roughness: 0.36,
-        metalness: 0.72,
-      });
-
-      const mPoles = new THREE.InstancedMesh(poleGeo, metalMat, lamps.length);
-      const mArms = new THREE.InstancedMesh(armGeo, metalMat, lamps.length);
-      mPoles.castShadow = true;
-
-      lamps.forEach((lp, i) => {
-        dummy.position.set(lp.x, lp.y, lp.z);
-        dummy.scale.set(1, 1, 1);
-        dummy.rotation.set(0, lp.rotY, 0);
-        dummy.updateMatrix();
-        mPoles.setMatrixAt(i, dummy.matrix);
-        mArms.setMatrixAt(i, dummy.matrix);
-      });
-      this.worldGroup.add(mPoles, mArms);
-    }
-
-    if (parkedCars.length > 0) {
-      this._addInstancedParkedCars(parkedCars);
-    }
+    for (const w of recon.waterPolys || []) occ.addPolygon('water', ring(w.outer), (w.holes || []).map(ring));
+    for (const w of recon.woodPolys || []) occ.addPolygon('wood', ring(w.outer));
+    for (const w of recon.urbanPolys || []) occ.addPolygon('urban', ring(w.outer));
+    this.occ = occ;
   }
 
-  _addInstancedParkedCars(cars) {
-    const n = cars.length;
-    const dummy = new THREE.Object3D();
-    const col = new THREE.Color();
+  _sidewalkWidth(r) {
+    const residential = r.cls === 'minor' || r.subcls === 'living_street';
+    return residential || r.cls === 'secondary' || r.cls === 'tertiary' ? (residential ? 2.6 : 2.2) : 0.35;
+  }
 
-    // Sculpted European compact hatchback/wagon lower body + greenhouse cabin + wheels
-    const lowerGeo = new THREE.BoxGeometry(1.78, 0.56, 4.15);
-    lowerGeo.translate(0, 0.50, 0);
-    const cabinGeo = new THREE.BoxGeometry(1.52, 0.50, 2.25);
-    cabinGeo.translate(0, 0.98, -0.18);
-    const glassGeo = new THREE.BoxGeometry(1.54, 0.40, 2.05);
-    glassGeo.translate(0, 0.99, -0.18);
+  /** Position and sideways direction along the route, u = 0..1. */
+  _routeAt(u) {
+    const p = this.routeCurve.getPoint(u);
+    const t = this.routeCurve.getTangent(u);
+    const l = Math.hypot(t.x, t.z) || 1;
+    return { x: p.x, z: p.z, nx: -t.z / l, nz: t.x / l, rotY: Math.atan2(t.x, t.z) };
+  }
 
-    const paintMat = new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      roughness: 0.24,
-      metalness: 0.55,
-      envMapIntensity: 1.25,
+  _buildStreetLife() {
+    const { recon, occ } = this;
+    const totalM = this.route.totalDistM;
+    const lamps = [];
+    const lampTaken = new Set();
+    const addLamp = (x, z, rotY) => {
+      const k = `${Math.floor(x / 14)}:${Math.floor(z / 14)}`;
+      if (lampTaken.has(k) || lamps.length >= 900) return;
+      lampTaken.add(k);
+      lamps.push({ x, y: this.groundY(x, z) + 0.05, z, rotY });
+    };
+    const mapped = recon.streetLamps || [];
+    for (const sl of mapped) {
+      const [x, z] = this.project([sl.lat, sl.lon]);
+      addLamp(x, z, this._yawToRoute(x, z));
+    }
+    const cars = [];
+    const carTaken = new Set();
+    for (let d = 14; d < totalM - 14; d += 7) {
+      const u = d / totalM;
+      const at = this._routeAt(u);
+      const pt = this.route.points[Math.min(this.route.points.length - 1, Math.round(u * (this.route.points.length - 1)))];
+      if (pt.surfaceCat !== 'paved' || !occ.inPolygon('urban', at.x, at.z)) continue;
+      if (this.bridges.heightAt(at.x, at.z, at.nz, -at.nx) !== null) continue;
+      const hw = pt.osmTags?.highway || '';
+      if (!mapped.length && d % 35 < 7) addLamp(at.x + at.nx * 3.6, at.z + at.nz * 3.6, Math.atan2(-at.nx, -at.nz));
+
+      if (!['residential', 'living_street', 'unclassified', 'minor'].includes(hw) || cars.length >= 220) continue;
+      if (fract(Math.sin(d * 19.3) * 43758.5) < 0.55) continue;
+      const side = fract(Math.sin(d * 3.7) * 9631.7) > 0.5 ? 1 : -1;
+      const x = at.x + at.nx * side * 3.75;
+      const z = at.z + at.nz * side * 3.75;
+      const k = `${Math.floor(x / 6)}:${Math.floor(z / 6)}`;
+      if (carTaken.has(k) || occ.inPolygon('building', x, z, 1.4) || occ.inPolygon('water', x, z, 1.5)) continue;
+      // Keep junctions free: only park where no other street crosses
+      if (this._roadsNear(x, z) > 1) continue;
+      carTaken.add(k);
+      cars.push({ x, y: this.groundY(x, z) + 0.13, z, rotY: at.rotY + (side > 0 ? 0 : Math.PI) });
+    }
+
+    if (lamps.length) {
+      const pole = new THREE.CylinderGeometry(0.04, 0.07, 5.2, 8).translate(0, 2.6, 0);
+      const curve = new THREE.QuadraticBezierCurve3(new THREE.Vector3(0, 5.1, 0), new THREE.Vector3(0, 5.6, 0.1), new THREE.Vector3(0, 5.55, 0.85));
+      const arm = new THREE.TubeGeometry(curve, 8, 0.032, 6);
+      const head = new THREE.SphereGeometry(0.17, 12, 8).scale(0.8, 0.42, 1.7).translate(0, 5.52, 1);
+      const metal = new THREE.MeshStandardMaterial({ color: 0x3f474c, roughness: 0.45, metalness: 0.6 });
+      const light = new THREE.MeshStandardMaterial({ color: 0xc9ced0, roughness: 0.3 });
+      const o = new THREE.Object3D();
+      for (const [geo, mat] of [[pole, metal], [arm, metal], [head, light]]) {
+        const m = new THREE.InstancedMesh(geo, mat, lamps.length);
+        lamps.forEach((lp, i) => {
+          o.position.set(lp.x, lp.y, lp.z);
+          o.rotation.y = lp.rotY;
+          o.updateMatrix();
+          m.setMatrixAt(i, o.matrix);
+        });
+        m.castShadow = true;
+        this.worldGroup.add(m);
+      }
+    }
+    this.worldGroup.add(buildParkedCars(cars));
+  }
+
+  _yawToRoute(x, z) {
+    let best = Infinity;
+    let yaw = 0;
+    for (const p of this.routeWorld) {
+      const d = (p[0] - x) ** 2 + (p[1] - z) ** 2;
+      if (d < best) {
+        best = d;
+        yaw = Math.atan2(p[0] - x, p[1] - z);
+      }
+    }
+    return yaw;
+  }
+
+  _roadsNear(x, z) {
+    let n = 0;
+    for (const line of this.roadLines) {
+      if (x < line.x0 - 7 || x > line.x1 + 7 || z < line.z0 - 7 || z > line.z1 + 7) continue;
+      for (let i = 1; i < line.pts.length; i++) {
+        const [ax, az] = line.pts[i - 1];
+        const dx = line.pts[i][0] - ax;
+        const dz = line.pts[i][1] - az;
+        const t = Math.max(0, Math.min(1, ((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz || 1)));
+        if (Math.hypot(x - ax - dx * t, z - az - dz * t) < 7) {
+          n++;
+          break;
+        }
+      }
+    }
+    return n;
+  }
+
+  _buildLandmarks() {
+    this.windmills = [];
+    for (const m of this.recon.windmills || []) {
+      const [x, z] = this.project([m.lat, m.lon]);
+      const mill = buildWindmill(x, this.groundY(x, z), z, m.heightM, this._yawToRoute(x, z) + 0.5);
+      this.windmills.push(mill);
+      this.worldGroup.add(mill);
+    }
+    this.labels?.set(this.recon.landmarks || [], (lm) => {
+      const [x, z] = this.project([lm.lat, lm.lon]);
+      const above = lm.heightM || { church: 24, windmill: 19, castle: 16, tower: 28, station: 9 }[lm.kind] || 8;
+      return { x, y: this.groundY(x, z) + above + 3, z };
     });
-    const glassMat = new THREE.MeshStandardMaterial({
-      color: 0x162029,
-      roughness: 0.08,
-      metalness: 0.2,
-      envMapIntensity: 1.4,
-    });
-    const wheelMat = new THREE.MeshStandardMaterial({ color: 0x1c1f22, roughness: 0.8 });
-
-    const mLower = new THREE.InstancedMesh(lowerGeo, paintMat, n);
-    const mCabin = new THREE.InstancedMesh(cabinGeo, paintMat, n);
-    const mGlass = new THREE.InstancedMesh(glassGeo, glassMat, n);
-    mLower.castShadow = true;
-    mCabin.castShadow = true;
-    mLower.receiveShadow = true;
-
-    const wheelGeo = new THREE.CylinderGeometry(0.31, 0.31, 1.84, 12);
-    wheelGeo.rotateZ(Math.PI / 2);
-    wheelGeo.translate(0, 0.31, 0);
-    const mAxleF = new THREE.InstancedMesh(wheelGeo, wheelMat, n);
-    const mAxleR = new THREE.InstancedMesh(wheelGeo, wheelMat, n);
-
-    const carPaints = [0x3d444d, 0xb8bec4, 0x1f2630, 0xdde1e4, 0x243447, 0x5c6166, 0x4a2525];
-
-    cars.forEach((c, i) => {
-      dummy.position.set(c.x, c.y, c.z);
-      dummy.rotation.set(0, c.rotY, 0);
-      dummy.scale.set(1, 1, 1);
-      dummy.updateMatrix();
-      mLower.setMatrixAt(i, dummy.matrix);
-      mCabin.setMatrixAt(i, dummy.matrix);
-      mGlass.setMatrixAt(i, dummy.matrix);
-
-      col.setHex(carPaints[i % carPaints.length]);
-      mLower.setColorAt(i, col);
-      mCabin.setColorAt(i, col);
-
-      const fwdX = Math.sin(c.rotY);
-      const fwdZ = Math.cos(c.rotY);
-      dummy.position.set(c.x + fwdX * 1.28, c.y, c.z + fwdZ * 1.28);
-      dummy.updateMatrix();
-      mAxleF.setMatrixAt(i, dummy.matrix);
-
-      dummy.position.set(c.x - fwdX * 1.28, c.y, c.z - fwdZ * 1.28);
-      dummy.updateMatrix();
-      mAxleR.setMatrixAt(i, dummy.matrix);
-    });
-
-    this.worldGroup.add(mLower, mCabin, mGlass, mAxleF, mAxleR);
   }
 
   applyVisualStyle(styleKey) {
@@ -2649,7 +1573,7 @@ export class GravelReconScene {
       this.scene.fog.color.setHex(0xe3bf98);
       this.sunOffset.set(-185, 68, -110);
       this.sunLight.color.setHex(0xffcca0);
-      this.sunLight.intensity = 2.2;
+      this.sunLight.intensity = 3.0;
     } else {
       this.terrainMesh.material = this.daylightTerrainMat;
       this.hdTilesGroup.visible = true;
@@ -2660,8 +1584,8 @@ export class GravelReconScene {
       this.skyUniforms.uSunColor.value.setHex(0xfff4de);
       this.scene.fog.color.setHex(0xcbdbe9);
       this.sunOffset.set(-135, 145, -105);
-      this.sunLight.color.setHex(0xfff5e4);
-      this.sunLight.intensity = 2.05;
+      this.sunLight.color.setHex(0xfff1da);
+      this.sunLight.intensity = 2.9;
     }
     this.skyUniforms.uSunDir.value.copy(this.sunOffset).normalize();
     this._rebuildSkyEnvironmentIBL();
@@ -2719,6 +1643,14 @@ export class GravelReconScene {
     this.progressU = Math.max(0, Math.min(0.9995, idxFloat / maxIdx));
     const movedMeters = (this.progressU - prevU) * this.route.totalDistM;
     this._syncCyclistToCurve(movedMeters, 0.016);
+    if (Math.abs(movedMeters) > 25) {
+      this.snapCamera = true; // jump along instead of flying over
+      if (this.cameraMode === 'overview' && this.cyclist) {
+        const shift = this.cyclist.mesh.position.clone().sub(this.controls.target);
+        this.controls.target.add(shift);
+        this.camera.position.add(shift);
+      }
+    }
     this.wakeRender(1.0);
   }
 
@@ -2736,7 +1668,8 @@ export class GravelReconScene {
 
     const pos = pt.clone().addScaledVector(right, this.lateralOffsetM);
     const groundY = (this.terrain.worldXZToElevation(pos.x, pos.z) - this.terrain.minEle) * this.exag;
-    pos.y = Math.max(pt.y, groundY) + 0.085;
+    const deck = this.bridges.heightAt(pos.x, pos.z, fwd.x, fwd.z);
+    pos.y = Math.max(pt.y, groundY, deck ?? -Infinity) + 0.085;
 
     const tanAhead = this.routeCurve.getTangent(Math.min(0.9999, cu + 0.003));
     const crossY = tan.x * tanAhead.z - tan.z * tanAhead.x;
@@ -2758,17 +1691,66 @@ export class GravelReconScene {
     const lean = Math.max(-0.34, Math.min(0.34, -pose.curvature * 1.8 * speedFactor));
     this.cyclist.advance(movedMeters, lean, dt);
 
-    this.sunLight.target.position.copy(pose.pos);
-    this.sunLight.position.copy(pose.pos).add(this.sunOffset);
+    this._placeSun(pose);
+    this.vegetation.updateLod(pose.pos.x, pose.pos.z);
+    this.vegetation.updateGrass(pose.pos.x + pose.fwd.x * 12, pose.pos.z + pose.fwd.z * 12);
+    this._requestMeasuredBuildings(pose.pos);
     this._updateHdGroundTiles(pose.pos);
+  }
+
+  /** Moves the shadow area in whole shadow-map pixels, which stops shadow edges from shimmering. */
+  _placeSun(pose) {
+    const texel = (this.sunLight.shadow.camera.right * 2) / this.sunLight.shadow.mapSize.width;
+    const c = pose.pos.clone().addScaledVector(pose.fwd, 45);
+    const m = this._sunMatrix || (this._sunMatrix = new THREE.Matrix4());
+    m.lookAt(this.sunOffset, new THREE.Vector3(), new THREE.Vector3(0, 1, 0));
+    const inv = m.clone().invert();
+    c.applyMatrix4(inv);
+    c.x = Math.round(c.x / texel) * texel;
+    c.y = Math.round(c.y / texel) * texel;
+    c.applyMatrix4(m);
+    this.sunLight.target.position.copy(c);
+    this.sunLight.position.copy(c).add(this.sunOffset);
+  }
+
+  _requestMeasuredBuildings(pos) {
+    if (!this.bag) return;
+    if (this._bagPos && this._bagPos.gen === this.worldGeneration && this._bagPos.distanceTo(pos) < 45) return;
+    this._bagPos = pos.clone();
+    this._bagPos.gen = this.worldGeneration;
+    const ahead = [180, 360, 540].map((d) => this.routeCurve.getPoint(Math.min(0.9995, this.progressU + d / this.route.totalDistM)));
+    this.bag.request([pos, ...ahead]);
   }
 
   wakeRender(seconds = 1.6) {
     this.activeRenderUntil = Math.max(this.activeRenderUntil || 0, performance.now() + seconds * 1000);
   }
 
+  /** Lowers the resolution step by step when a device can't keep up, so riding stays smooth. */
+  _adaptQuality(frameMs) {
+    if (this.isSoftwareWebGL || frameMs > 400) return;
+    this.frameAvg = (this.frameAvg ?? 16) * 0.95 + frameMs * 0.05;
+    this.frameCount = (this.frameCount || 0) + 1;
+    if (this.frameCount < 90 || this.frameAvg < 30) return;
+    this.frameCount = 0;
+    this.frameAvg = 16;
+    const pr = this.renderer.getPixelRatio();
+    if (pr > 1) this._setPixelRatio(Math.max(1, pr - 0.35));
+    else if (this.gtaoPass?.enabled) this.gtaoPass.enabled = false;
+    else if (pr > 0.75) this._setPixelRatio(0.75);
+  }
+
+  _setPixelRatio(pr) {
+    this.renderer.setPixelRatio(pr);
+    this.composer?.setPixelRatio(pr);
+  }
+
   _renderFrame() {
-    if (this.composer && this.cameraMode !== 'overview') {
+    if (this.route) {
+      const focus = this.cyclist?.mesh.position || this.camera.position;
+      this.labels.update(this.camera, window.innerWidth, window.innerHeight, focus, this.cameraMode === 'overview');
+    }
+    if (this.composer) {
       this.composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);
@@ -2792,12 +1774,16 @@ export class GravelReconScene {
     if (hasInput) {
       this.wakeRender(1.0);
     } else if (now > this.activeRenderUntil) {
-      this.clock.getDelta();
+      this.lastTickMs = now;
       return;
     }
 
-    this.lastFrameRenderMs = now;
-    const dt = Math.min(0.05, this.clock.getDelta());
+    const frameMs = now - this.lastTickMs;
+    const dt = Math.min(0.05, frameMs / 1000);
+    this.lastTickMs = now;
+    this.uTime.value += dt;
+    this._adaptQuality(frameMs);
+    for (const m of this.windmills || []) m.userData.sails.rotation.z -= dt * 0.55;
 
     if (!this.route || !this.terrain || !this.routeCurve) {
       this._renderFrame();
@@ -2856,7 +1842,7 @@ export class GravelReconScene {
         (this.terrain.worldXZToElevation(desiredCam.x, desiredCam.z) - this.terrain.minEle) * this.exag;
       desiredCam.y = Math.max(desiredCam.y, groundAtCam + 0.88);
 
-      if (this.nearWallGrid && this.nearWallGrid.size > 0) {
+      if (this.buildings?.wallGrid.size) {
         const ax = pose.pos.x;
         const az = pose.pos.z;
         const rx = desiredCam.x - ax;
@@ -2870,11 +1856,11 @@ export class GravelReconScene {
 
         for (let gz = gz0; gz <= gz1; gz++) {
           for (let gx = gx0; gx <= gx1; gx++) {
-            const segs = this.nearWallGrid.get(`${gx}:${gz}`);
+            const segs = this.buildings.wallGrid.get(`${gx}:${gz}`);
             if (!segs) continue;
             for (let s = 0; s < segs.length; s++) {
               const seg = segs[s];
-              if (desiredCam.y > seg.yTop + 0.35) continue;
+              if (seg.owner.dead || desiredCam.y > seg.yTop + 0.35) continue;
               const sx = seg.bx - seg.ax;
               const sz = seg.bz - seg.az;
               const denom = rx * sz - rz * sx;
@@ -2897,7 +1883,8 @@ export class GravelReconScene {
         }
       }
 
-      this.camera.position.lerp(desiredCam, Math.min(1, dt * 10));
+      this.camera.position.lerp(desiredCam, this.snapCamera ? 1 : Math.min(1, dt * 10));
+      this.snapCamera = false;
 
       const lookTarget = new THREE.Vector3(
         pose.pos.x + pose.fwd.x * 5.2,
@@ -2909,8 +1896,4 @@ export class GravelReconScene {
 
     this._renderFrame();
   }
-}
-
-function fract(x) {
-  return x - Math.floor(x);
 }

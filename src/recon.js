@@ -182,10 +182,11 @@ function buildRouteCorridorTiles(route, maxTiles = 12) {
     const key = `${gx}:${gy}`;
     if (!seen.has(key)) {
       seen.add(key);
-      const minLon = gx * tileLon - 0.0003;
-      const minLat = gy * tileLat - 0.00025;
-      const maxLon = (gx + 1) * tileLon + 0.0003;
-      const maxLat = (gy + 1) * tileLat + 0.00025;
+      // Look ~70 m past the edge, so landmarks just beside the route are included
+      const minLon = gx * tileLon - 0.001;
+      const minLat = gy * tileLat - 0.00065;
+      const maxLon = (gx + 1) * tileLon + 0.001;
+      const maxLat = (gy + 1) * tileLat + 0.00065;
       allTiles.push({
         bbox: [minLon, minLat, maxLon, maxLat],
         centerLat: (minLat + maxLat) / 2,
@@ -238,8 +239,8 @@ async function fetchJsonWithTimeout(url, timeoutMs = 5500, retries = 1) {
   return null;
 }
 
-export async function runOsmAndWeatherRecon(route, onProgress) {
-  const corridorTiles = buildRouteCorridorTiles(route, 12);
+export async function runOsmAndWeatherRecon(route, onProgress, terrainReady = null) {
+  const corridorTiles = buildRouteCorridorTiles(route, 36);
   const { centerLat, centerLon } = route.bounds;
 
   const weatherUrl = `/api/weather/forecast?latitude=${centerLat.toFixed(4)}&longitude=${centerLon.toFixed(4)}&past_days=3&forecast_days=1&hourly=precipitation&current=temperature_2m,wind_speed_10m,wind_direction_10m`;
@@ -247,13 +248,16 @@ export async function runOsmAndWeatherRecon(route, onProgress) {
   const vectorWorldPromise = fetchWorldVectorTiles(route, onProgress);
 
   const osmPayloads = [];
-  const boxesParam = corridorTiles.map((t) => t.bbox.map((v) => v.toFixed(5)).join(',')).join(';');
-  const batchOsm = await fetchJsonWithTimeout(`/api/osm-batch?boxes=${encodeURIComponent(boxesParam)}`, 8500, 0);
-  if (Array.isArray(batchOsm?.payloads)) {
-    for (const item of batchOsm.payloads) {
-      if (item?.elements && item?.bbox) {
-        osmPayloads.push({ tile: { bbox: item.bbox }, elements: item.elements });
-      }
+  const OSM_BATCH = 12;
+  const batches = [];
+  for (let i = 0; i < corridorTiles.length; i += OSM_BATCH) {
+    batches.push(corridorTiles.slice(i, i + OSM_BATCH).map((t) => t.bbox.map((v) => v.toFixed(5)).join(',')).join(';'));
+  }
+  // One batch at a time, to stay polite towards the OpenStreetMap servers
+  for (const boxes of batches) {
+    const batch = await fetchJsonWithTimeout(`/api/osm-batch?boxes=${encodeURIComponent(boxes)}`, 20000, 0);
+    for (const item of batch?.payloads || []) {
+      if (item?.elements && item?.bbox) osmPayloads.push({ tile: { bbox: item.bbox }, elements: item.elements });
     }
   }
 
@@ -277,6 +281,8 @@ export async function runOsmAndWeatherRecon(route, onProgress) {
   const pavedPoints = [];
   const barriers = [];
   const osmBuildings = [];
+  const landmarks = [];
+  const windmills = [];
   const forestPolys = [];
   const treeNodes = [];
   const treeRows = [];
@@ -303,16 +309,32 @@ export async function runOsmAndWeatherRecon(route, onProgress) {
         lat: node.lat,
         lon: node.lon,
         conifer: t.leaf_type === 'needleleaved',
+        genus: (t.genus || (t.species || t.taxon || '').split(' ')[0]).toLowerCase(),
+        heightM: parseFloat(t.height || '0') || 0,
+        pollard: /pollard/.test(t['tree:shape'] || t.shape || ''),
       });
     } else if (t.highway === 'street_lamp' && streetLamps.length < 1800) {
       streetLamps.push({ lat: node.lat, lon: node.lon });
     }
+    if (t.man_made === 'windmill') windmills.push({ lat: node.lat, lon: node.lon, name: t.name || '', heightM: parseFloat(t.height || '0') || 0 });
+    const lm = landmarkFromTags(t, node.lat, node.lon);
+    if (lm) landmarks.push(lm);
   }
 
   for (const way of ways.values()) {
     const t = way.tags || {};
     const wayCoords = (way.nodes || []).map((id) => nodes.get(id)).filter(Boolean);
     if (wayCoords.length < 2) continue;
+
+    if (t.name || t.man_made === 'windmill' || t.building === 'windmill') {
+      const la = wayCoords.reduce((s, c) => s + c.lat, 0) / wayCoords.length;
+      const lo = wayCoords.reduce((s, c) => s + c.lon, 0) / wayCoords.length;
+      const lm = landmarkFromTags(t, la, lo);
+      if (lm) landmarks.push(lm);
+      if (t.man_made === 'windmill' || t.building === 'windmill') {
+        windmills.push({ lat: la, lon: lo, name: t.name || '', heightM: parseFloat(t.height || '0') || 0 });
+      }
+    }
 
     if (t.highway) {
       const cls = classifyOsmWay(t);
@@ -324,8 +346,6 @@ export async function runOsmAndWeatherRecon(route, onProgress) {
           aLon: a.lon,
           bLat: b.lat,
           bLon: b.lon,
-          midLat: (a.lat + b.lat) / 2,
-          midLon: (a.lon + b.lon) / 2,
           cls,
           tags: t,
         });
@@ -342,7 +362,7 @@ export async function runOsmAndWeatherRecon(route, onProgress) {
         coords: wayCoords.map((n) => [n.lat, n.lon]),
         widthM: t.waterway === 'river' || t.waterway === 'canal' ? 11 : 4.0,
       });
-    } else if (t.building && wayCoords.length >= 4 && osmBuildings.length < 3500) {
+    } else if ((t.building || t['building:part']) && wayCoords.length >= 4 && osmBuildings.length < 3500) {
       const coords = wayCoords.map((n) => [n.lat, n.lon]);
       if (
         coords.length > 3 &&
@@ -362,7 +382,8 @@ export async function runOsmAndWeatherRecon(route, onProgress) {
         material: t['building:material'] || '',
         colour: t['building:colour'] || '',
         roofColour: t['roof:colour'] || '',
-        buildingType: t.building,
+        buildingType: t['tower:type'] || t.man_made === 'tower' ? 'tower' : t.building || '',
+        year: parseInt(t.start_date || '0', 10) || 0,
       });
     } else if ((t.natural === 'wood' || t.landuse === 'forest') && forestPolys.length < 300) {
       forestPolys.push({
@@ -383,8 +404,6 @@ export async function runOsmAndWeatherRecon(route, onProgress) {
         aLon: a[1],
         bLat: b[0],
         bLon: b[1],
-        midLat: (a[0] + b[0]) * 0.5,
-        midLon: (a[1] + b[1]) * 0.5,
         cls,
         tags: { highway: r.subcls || r.cls, ...(r.surface ? { surface: r.surface } : {}) },
       });
@@ -395,19 +414,26 @@ export async function runOsmAndWeatherRecon(route, onProgress) {
   }
 
   const cellSize = 0.0025;
-  const osmGrid = new Map();
-  for (const seg of highwaySegs) {
-    const k = `${Math.floor(seg.midLat / cellSize)}:${Math.floor(seg.midLon / cellSize)}`;
-    if (!osmGrid.has(k)) osmGrid.set(k, []);
-    osmGrid.get(k).push(seg);
-  }
-
-  const mvtGrid = new Map();
-  for (const seg of mvtSegs) {
-    const k = `${Math.floor(seg.midLat / cellSize)}:${Math.floor(seg.midLon / cellSize)}`;
-    if (!mvtGrid.has(k)) mvtGrid.set(k, []);
-    mvtGrid.get(k).push(seg);
-  }
+  // Register each segment in every cell it passes, so long straight roads are found along their full length
+  const indexSegments = (segs) => {
+    const grid = new Map();
+    for (const seg of segs) {
+      const n = Math.max(1, Math.ceil(Math.max(Math.abs(seg.bLat - seg.aLat), Math.abs(seg.bLon - seg.aLon)) / (cellSize * 0.5)));
+      let last = '';
+      for (let i = 0; i <= n; i++) {
+        const la = seg.aLat + ((seg.bLat - seg.aLat) * i) / n;
+        const lo = seg.aLon + ((seg.bLon - seg.aLon) * i) / n;
+        const k = `${Math.floor(la / cellSize)}:${Math.floor(lo / cellSize)}`;
+        if (k === last) continue;
+        last = k;
+        if (!grid.has(k)) grid.set(k, []);
+        grid.get(k).push(seg);
+      }
+    }
+    return grid;
+  };
+  const osmGrid = indexSegments(highwaySegs);
+  const mvtGrid = indexSegments(mvtSegs);
 
   const cosLat = Math.cos(centerLat * (Math.PI / 180));
   const isInsideCoveredTile = (lat, lon) =>
@@ -490,7 +516,18 @@ export async function runOsmAndWeatherRecon(route, onProgress) {
     }
   }
 
+  // Route heights and gradients come from the terrain, so wait for it before looking for steep pitches
+  await terrainReady;
+
   // Merge buildings: prefer complete MVT footprints (covers full neighborhood!), falling back to OSM buildings if MVT unavailable
+  const distToRoute = (lat, lon) => {
+    let best = Infinity;
+    for (const p of route.points) {
+      const d = Math.hypot((p.lat - lat) * 111320, (p.lon - lon) * cosLat * 111320);
+      if (d < best) best = d;
+    }
+    return best;
+  };
   let mergedBuildings = worldVector.buildings;
   if (!mergedBuildings.length && osmBuildings.length) {
     mergedBuildings = osmBuildings.map((b) => {
@@ -498,12 +535,12 @@ export async function runOsmAndWeatherRecon(route, onProgress) {
       const cLon = b.outer.reduce((s, c) => s + c[1], 0) / b.outer.length;
       return {
         ...b,
-        heightM: b.heightM > 1.5 ? b.heightM : 6.8,
+        heightKnown: b.heightM > 1.5,
         minHeightM: 0,
-        areaM2: 75,
+        areaM2: ringAreaM2(b.outer, cosLat),
         centerLat: cLat,
         centerLon: cLon,
-        distToRouteM: 50,
+        distToRouteM: distToRoute(cLat, cLon),
       };
     });
   } else if (mergedBuildings.length && osmBuildings.length) {
@@ -530,7 +567,12 @@ export async function runOsmAndWeatherRecon(route, onProgress) {
           for (const ob of arr) {
             const d = Math.hypot((ob.centerLat - mb.centerLat) * 111320, (ob.centerLon - mb.centerLon) * cosLat * 111320);
             if (d < 6.5) {
-              if (ob.heightM > 1.5) mb.heightM = ob.heightM;
+              if (ob.heightM > 1.5) {
+                mb.heightM = ob.heightM;
+                mb.heightKnown = true;
+              }
+              if (ob.buildingType) mb.buildingType = ob.buildingType;
+              if (ob.year) mb.year = ob.year;
               if (ob.roofShape) mb.roofShape = ob.roofShape;
               if (ob.colour) mb.colour = ob.colour;
               if (ob.roofColour) mb.roofColour = ob.roofColour;
@@ -544,7 +586,7 @@ export async function runOsmAndWeatherRecon(route, onProgress) {
 
   const weather = summarizeWeather(weatherData, route.points);
 
-  let elevGainM = 0;
+  const elevGainM = climbMeters(route.points);
   const catCounts = { fast_gravel: 0, rough_gravel: 0, mystery: 0, hazard: 0, paved: 0 };
   let maxPitchPct = 0;
 
@@ -552,10 +594,6 @@ export async function runOsmAndWeatherRecon(route, onProgress) {
     const p = route.points[i];
     catCounts[p.surfaceCat] = (catCounts[p.surfaceCat] || 0) + 1;
     if (Math.abs(p.gradePct) > Math.abs(maxPitchPct)) maxPitchPct = p.gradePct;
-    if (i > 0) {
-      const diff = p.ele - route.points[i - 1].ele;
-      if (diff > 0.18) elevGainM += diff;
-    }
   }
 
   const totalPts = Math.max(1, route.points.length);
@@ -587,25 +625,129 @@ export async function runOsmAndWeatherRecon(route, onProgress) {
     treeNodes,
     treeRows,
     streetLamps,
+    rails: worldVector.rails,
+    windmills: dedupeByDistance(windmills, 25, cosLat),
+    landmarks: mergeLandmarks(landmarks, worldVector.pois, cosLat),
   };
+}
+
+/** Total climb, ignoring wobbles under 3 m so noise is not counted and long gentle climbs are. */
+export function climbMeters(points, threshold = 3) {
+  if (!points.length) return 0;
+  let gain = 0;
+  let low = points[0].ele;
+  let high = low;
+  let climbing = false;
+  for (const { ele } of points) {
+    if (climbing) {
+      if (ele > high) {
+        gain += ele - high;
+        high = ele;
+      } else if (high - ele >= threshold) {
+        climbing = false;
+        low = ele;
+      }
+    } else if (ele < low) {
+      low = ele;
+    } else if (ele - low >= threshold) {
+      gain += ele - low;
+      high = ele;
+      climbing = true;
+    }
+  }
+  return Math.round(gain);
+}
+
+function ringAreaM2(ring, cosLat) {
+  let a = 0;
+  for (let i = 0; i < ring.length; i++) {
+    const [la1, lo1] = ring[i];
+    const [la2, lo2] = ring[(i + 1) % ring.length];
+    a += ((lo1 - ring[0][1]) * (la2 - ring[0][0]) - (lo2 - ring[0][1]) * (la1 - ring[0][0])) * cosLat * 111320 ** 2;
+  }
+  return Math.abs(a) / 2;
+}
+
+const LANDMARK_POI = {
+  place_of_worship: 'church',
+  castle: 'castle',
+  attraction: 'sight',
+  museum: 'museum',
+  art_gallery: 'museum',
+  monument: 'monument',
+  railway: 'station',
+  town_hall: 'sight',
+  stadium: 'sight',
+  theatre: 'sight',
+  zoo: 'sight',
+  viewpoint: 'viewpoint',
+};
+
+function landmarkFromTags(t, lat, lon) {
+  if (!t.name) return null;
+  let kind = '';
+  if (t.man_made === 'windmill' || t.building === 'windmill') kind = 'windmill';
+  else if (t.historic === 'castle' || t.building === 'castle') kind = 'castle';
+  else if (t.man_made === 'tower' || t.man_made === 'water_tower' || t.man_made === 'lighthouse') kind = 'tower';
+  else if (t.amenity === 'place_of_worship' || ['church', 'cathedral', 'chapel'].includes(t.building)) kind = 'church';
+  else if (t.railway === 'station') kind = 'station';
+  else if (t.tourism === 'museum') kind = 'museum';
+  else if (t.tourism === 'viewpoint') kind = 'viewpoint';
+  else if (t.tourism === 'attraction') kind = 'sight';
+  else if (t.natural === 'peak') kind = 'peak';
+  else if (['monument', 'memorial', 'ruins', 'city_gate', 'fort'].includes(t.historic)) kind = 'monument';
+  if (!kind) return null;
+  return { lat, lon, name: t.name, kind, heightM: parseFloat(t.height || '0') || 0 };
+}
+
+function dedupeByDistance(list, meters, cosLat) {
+  const out = [];
+  for (const a of list) {
+    if (!out.some((b) => Math.hypot((a.lat - b.lat) * 111320, (a.lon - b.lon) * cosLat * 111320) < meters)) out.push(a);
+  }
+  return out;
+}
+
+function mergeLandmarks(fromOsm, pois, cosLat) {
+  const all = [...fromOsm];
+  for (const p of pois || []) {
+    const kind = LANDMARK_POI[p.cls];
+    if (kind && p.rank < 60) all.push({ lat: p.lat, lon: p.lon, name: p.name, kind, heightM: 0 });
+  }
+  const out = [];
+  for (const a of all) {
+    const dup = out.some(
+      (b) => b.name === a.name && Math.hypot((a.lat - b.lat) * 111320, (a.lon - b.lon) * cosLat * 111320) < 250
+    );
+    if (!dup) out.push(a);
+  }
+  return out;
 }
 
 function summarizeWeather(weatherData, points) {
   if (!weatherData) {
     return {
-      rain72hMm: 0,
-      windKmh: 15,
-      windDirDeg: 235,
-      windCompass: 'SW',
-      tempC: 14,
-      verdict: 'Fast & Dry',
-      severity: 'good',
-      tireAdvice: '38–40mm Fast',
+      available: false,
+      rain72hMm: null,
+      windKmh: 0,
+      windDirDeg: 0,
+      windCompass: '',
+      tempC: null,
+      verdict: 'No weather data',
+      severity: 'warn',
+      tireAdvice: '—',
     };
   }
 
   const precipArr = weatherData.hourly?.precipitation || [];
-  const rain72hMm = Number(precipArr.slice(0, 72).reduce((s, v) => s + (v || 0), 0).toFixed(1));
+  // The series starts at midnight three days ago, so pick the 72 hours that end now
+  const times = weatherData.hourly?.time || [];
+  const nowIso = weatherData.current?.time || new Date().toISOString().slice(0, 16);
+  let endIdx = times.findIndex((t) => t > nowIso);
+  if (endIdx < 0) endIdx = precipArr.length;
+  const rain72hMm = Number(
+    precipArr.slice(Math.max(0, endIdx - 72), endIdx).reduce((s, v) => s + (v || 0), 0).toFixed(1)
+  );
   const windKmh = Math.round(weatherData.current?.wind_speed_10m ?? 14);
   const windDirDeg = Math.round(weatherData.current?.wind_direction_10m ?? 240);
   const tempC = Math.round(weatherData.current?.temperature_2m ?? 12);
@@ -632,7 +774,7 @@ function summarizeWeather(weatherData, points) {
     tireAdvice = '45mm Low PSI';
   }
 
-  return { rain72hMm, windKmh, windDirDeg, windCompass, tempC, verdict, severity, tireAdvice };
+  return { available: true, rain72hMm, windKmh, windDirDeg, windCompass, tempC, verdict, severity, tireAdvice };
 }
 
 function detectHotspots(route, barriers, weather, cosLat) {

@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Gravel Recon 3D — Playable GPX Line & Surface World</title>
     <meta
       name="description"
@@ -80,6 +80,8 @@
             <button type="button" class="style-btn" data-style="golden" id="style-golden">Golden</button>
             <button type="button" class="style-btn" data-style="xray" id="style-xray">Slope X-Ray</button>
           </div>
+
+          <button type="button" id="btn-places" class="btn-recon-toggle" aria-pressed="true" title="Show or hide place names">Places</button>
 
           <button type="button" id="btn-drawer-toggle" class="btn-recon-toggle" aria-expanded="true">
             <span>Recon</span>
@@ -175,6 +177,14 @@
           </div>
         </div>
       </section>
+
+      <!-- Credits required by the data licences -->
+      <footer class="map-credits">
+        ©
+        <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>
+        · <a href="https://openmaptiles.org" target="_blank" rel="noopener">OpenMapTiles</a> · OpenFreeMap ·
+        <a href="https://3dbag.nl" target="_blank" rel="noopener">3DBAG (CC BY 4.0)</a> · PDOK · Esri · Open-Meteo
+      </footer>
     </div>
 
     <script type="module" src="/src/main.js"></script>
