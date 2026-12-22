@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>Gravel Recon 3D — Playable GPX Line & Surface World</title>
+    <meta
+      name="description"
+      content="Upload any gravel biking GPX route and drop onto a sunlit 3D gravel world with real DEM relief, OSM surface detection, gates, 72h soil conditions, and playable cyclist chase camera."
+    />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23e08b2c' stroke-width='2.4'%3E%3Cpath d='M3 18L9 7l4 6 3-4 5 9H3z'/%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="app-shell">
+      <!-- Full-bleed 3D World Canvas -->
+      <main id="viewport-container" aria-label="3D Gravel World">
+        <canvas id="recon-canvas"></canvas>
+
+        <!-- Drag & Drop GPX Overlay -->
+        <div id="dropzone-overlay" class="hidden" aria-hidden="true">
+          <div class="dropzone-box">
+            <span class="dropzone-kicker">3D WORLD COMPILER</span>
+            <h2>Drop your .GPX route anywhere</h2>
+            <p>Generates sunlit 3D terrain, gravel surfaces, forests &amp; recon hotspots</p>
+          </div>
+        </div>
+
+        <!-- Compilation Toast -->
+        <div id="loading-banner" class="loading-banner" role="status" aria-live="polite">
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="loading-text">Building 3D gravel world…</span>
+        </div>
+      </main>
+
+      <!-- Compact Top HUD Bar -->
+      <header id="top-bar" class="top-bar">
+        <div class="top-left">
+          <div class="brand-badge" title="Gravel Recon 3D">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3">
+              <path d="M3 18L9 7l4 6 3-4 5 9H3z" stroke-linejoin="round" />
+            </svg>
+            <h1 class="brand-name">GravelPeaks</h1>
+          </div>
+
+          <label class="route-picker" for="preset-select">
+            <span class="sr-only">Select route</span>
+            <select id="preset-select" aria-label="Select route">
+              <option value="limburg">NL · South Limburg Holloways</option>
+              <option value="utrecht">NL · Utrecht City &amp; Amelisweerd</option>
+              <option value="veluwe">NL · Posbank &amp; Veluwe Sand</option>
+              <option value="ardennes">BE · Ardennes Forest Ridges</option>
+            </select>
+          </label>
+
+          <label for="gpx-file-input" id="btn-upload-gpx" class="btn-upload" tabindex="0">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" y1="3" x2="12" y2="15" />
+            </svg>
+            <span>GPX</span>
+          </label>
+          <input id="gpx-file-input" type="file" accept=".gpx,application/gpx+xml,text/xml" class="sr-only" />
+        </div>
+
+        <div class="top-right">
+          <div class="style-pills" role="group" aria-label="3D Environment Style">
+            <button type="button" class="style-btn active" data-style="daylight" id="style-daylight">Daylight</button>
+            <button type="button" class="style-btn" data-style="golden" id="style-golden">Golden</button>
+            <button type="button" class="style-btn" data-style="xray" id="style-xray">Slope X-Ray</button>
+          </div>
+
+          <button type="button" id="btn-drawer-toggle" class="btn-recon-toggle" aria-expanded="true">
+            <span>Recon</span>
+            <span id="badge-hotspot-total" class="count-chip mono">0</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Collapsible Recon Triage Drawer -->
+      <aside id="triage-drawer" class="triage-drawer" aria-label="Route Recon Triage">
+        <div class="drawer-head">
+          <span id="route-title" class="drawer-route-title">South Limburg Holloways</span>
+          <button type="button" id="btn-close-drawer" class="btn-close-drawer" aria-label="Close recon drawer">✕</button>
+        </div>
+
+        <div class="stats-row">
+          <div class="stat-box">
+            <span class="st-lbl">DIST</span>
+            <span id="sum-dist" class="st-val mono">—</span>
+          </div>
+          <div class="stat-box">
+            <span class="st-lbl">CLIMB</span>
+            <span id="sum-gain" class="st-val mono">—</span>
+          </div>
+          <div class="stat-box">
+            <span class="st-lbl">GRAVEL</span>
+            <span id="sum-unpaved" class="st-val mono">—</span>
+          </div>
+          <div class="stat-box">
+            <span class="st-lbl">MAX</span>
+            <span id="sum-maxgrade" class="st-val mono">—</span>
+          </div>
+        </div>
+
+        <div class="weather-strip">
+          <div class="w-top">
+            <span class="w-kicker">72H SOIL &amp; WIND</span>
+            <span id="weather-badge" class="condition-tag">Scanning…</span>
+          </div>
+          <div class="w-grid">
+            <span>Rain <strong id="w-rain" class="mono">—</strong></span>
+            <span>Wind <strong id="w-wind" class="mono">—</strong></span>
+            <span>Tires <strong id="w-tire">—</strong></span>
+          </div>
+        </div>
+
+        <div class="surface-strip">
+          <div id="surface-bar" class="surface-bar"></div>
+          <div id="surface-legend" class="surface-legend"></div>
+        </div>
+
+        <div class="hotspots-head">
+          <span>HOTSPOTS TO CHECK</span>
+          <span class="hs-hint">Tap to jump there</span>
+        </div>
+        <div id="hotspot-list" class="hotspot-list"></div>
+      </aside>
+
+      <!-- Live Floating Rider Telemetry Pill + Bottom Scrub Bar -->
+      <section id="bottom-hud" class="bottom-hud" aria-label="Rider Controls and Elevation Scrub">
+        <!-- Live Spot Telemetry Strip -->
+        <div class="telemetry-bar">
+          <div class="tele-main">
+            <span id="tele-km" class="tele-km mono">km 0.00</span>
+            <span id="tele-ele" class="tele-item mono">0 m</span>
+            <span id="tele-grade" class="tele-item mono">0.0%</span>
+            <span id="tele-surface" class="tele-surf-pill">Gravel</span>
+            <span id="tele-bailout" class="tele-bailout mono">Bailout —</span>
+          </div>
+          <div id="tele-tags" class="tele-tags"></div>
+        </div>
+
+        <!-- Bottom Scrub & Camera Card -->
+        <div class="dock-card">
+          <div class="dock-controls">
+            <div class="cam-pills" role="group" aria-label="Camera View">
+              <button type="button" class="cam-btn active" data-cam="chase" id="cam-chase">Rider 3D</button>
+              <button type="button" class="cam-btn" data-cam="pov" id="cam-pov">Handlebar</button>
+              <button type="button" class="cam-btn" data-cam="overview" id="cam-overview">Map</button>
+            </div>
+
+            <div class="ride-actions">
+              <button type="button" id="btn-play" class="btn-ride">
+                <span id="play-icon">▶</span>
+                <span id="play-label">Ride</span>
+              </button>
+              <button type="button" id="btn-speed" class="btn-speed mono" title="Cruise speed">4×</button>
+            </div>
+          </div>
+
+          <div class="profile-box">
+            <canvas id="profile-canvas" aria-label="Elevation and surface scrub profile"></canvas>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
