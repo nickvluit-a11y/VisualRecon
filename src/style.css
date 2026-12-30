@@ -1,15 +1,16 @@
 :root {
-  --hud-bg: rgba(16, 23, 29, 0.8);
-  --hud-bg-solid: #141c23;
+  --hud-bg: rgba(20, 26, 32, 0.82);
+  --hud-bg-solid: #161d24;
   --hud-elevated: rgba(255, 255, 255, 0.09);
-  --hud-hover: rgba(255, 255, 255, 0.15);
+  --hud-hover: rgba(255, 255, 255, 0.16);
   --hud-border: rgba(255, 255, 255, 0.14);
 
-  --text-main: #f6f8fa;
-  --text-sub: #c0ccd6;
-  --text-dim: #8a99a8;
+  --text-main: #f8fafc;
+  --text-sub: #cbd5e1;
+  --text-dim: #94a3b8;
 
-  --accent: #e58e26;
+  --accent: #f59e0b;
+  --accent-green: #34d399;
   --surf-fast: #34b372;
   --surf-rough: #d98a2b;
   --surf-mystery: #2da8d8;
@@ -33,7 +34,7 @@ body {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: #b8daf5;
+  background: #b8d4ee;
   color: var(--text-main);
   font-family: var(--font-sans);
   font-size: 13px;
@@ -82,7 +83,7 @@ body {
   cursor: grabbing;
 }
 
-/* Top HUD Bar */
+/* Top Bar */
 .top-bar {
   position: absolute;
   top: 10px;
@@ -98,7 +99,7 @@ body {
   -webkit-backdrop-filter: blur(16px);
   border: 1px solid var(--hud-border);
   border-radius: 12px;
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.24);
   z-index: 30;
 }
 
@@ -121,20 +122,20 @@ body {
 .brand-name {
   margin: 0;
   font-size: 14px;
-  font-weight: 700;
+  font-weight: 800;
   color: var(--text-main);
   letter-spacing: -0.02em;
 }
 
 .route-picker {
   flex: 1;
-  max-width: 300px;
-  min-width: 90px;
+  max-width: 265px;
+  min-width: 110px;
 }
 
 .route-picker select {
   width: 100%;
-  height: 32px;
+  height: 31px;
   padding: 0 8px;
   background: var(--hud-elevated);
   color: var(--text-main);
@@ -147,12 +148,17 @@ body {
   cursor: pointer;
 }
 
+.route-picker select option {
+  background: #161d24;
+  color: #f8fafc;
+}
+
 .btn-upload {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 32px;
-  padding: 0 11px;
+  height: 31px;
+  padding: 0 10px;
   background: var(--accent);
   color: #101418;
   font-weight: 700;
@@ -164,7 +170,7 @@ body {
 }
 
 .btn-upload:hover {
-  filter: brightness(1.07);
+  filter: brightness(1.08);
 }
 
 .top-right {
@@ -174,15 +180,45 @@ body {
   flex-shrink: 0;
 }
 
-.style-pills {
+/* Time of Day Continuous Slider */
+.tod-control {
   display: inline-flex;
-  background: rgba(0, 0, 0, 0.35);
+  align-items: center;
+  gap: 6px;
+  height: 31px;
+  padding: 0 9px;
+  background: rgba(0, 0, 0, 0.34);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 7px;
+}
+
+.tod-icon {
+  font-size: 13px;
+  color: #fcd34d;
+}
+
+#tod-slider {
+  width: 78px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.tod-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-sub);
+  min-width: 34px;
+}
+
+.cam-pills {
+  display: inline-flex;
+  background: rgba(0, 0, 0, 0.36);
   padding: 2px;
   border-radius: 7px;
   border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
-.style-btn {
+.cam-btn {
   border: none;
   background: transparent;
   color: var(--text-sub);
@@ -192,18 +228,20 @@ body {
   padding: 5px 9px;
   border-radius: 5px;
   cursor: pointer;
+  white-space: nowrap;
 }
 
-.style-btn.active {
-  background: var(--hud-hover);
-  color: #fff;
+.cam-btn.active {
+  background: var(--accent);
+  color: #101418;
+  font-weight: 700;
 }
 
 .btn-recon-toggle {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 32px;
+  height: 31px;
   padding: 0 10px;
   background: var(--hud-elevated);
   color: var(--text-main);
@@ -215,6 +253,10 @@ body {
   cursor: pointer;
 }
 
+.btn-recon-toggle[aria-pressed='true'] {
+  border-color: rgba(245, 158, 11, 0.5);
+}
+
 .count-chip {
   background: var(--accent);
   color: #101418;
@@ -224,23 +266,167 @@ body {
   border-radius: 99px;
 }
 
-/* Collapsible Recon Drawer */
+/* Quick Neighborhood Drop-In Strip */
+.hood-bar {
+  position: absolute;
+  top: 58px;
+  left: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100vw - 20px);
+  padding: 4px 8px;
+  background: rgba(18, 23, 29, 0.72);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 99px;
+  z-index: 25;
+  overflow-x: auto;
+}
+
+.hood-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.hood-kicker {
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: var(--text-dim);
+  padding-left: 3px;
+  flex-shrink: 0;
+}
+
+.hood-pills {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hood-pill {
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-sub);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 99px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.hood-pill:hover,
+.hood-pill.active {
+  background: rgba(245, 158, 11, 0.24);
+  border-color: rgba(245, 158, 11, 0.65);
+  color: #fff;
+}
+
+/* 3D Overlook Clickable Neighborhood Drop-In Pins */
+.overlook-pins-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 24;
+  overflow: hidden;
+}
+
+.overlook-pin {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 7px 12px;
+  background: rgba(18, 23, 29, 0.9);
+  border: 1.5px solid var(--accent);
+  border-radius: 12px;
+  color: #fff;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.4);
+  transition: background 0.15s ease;
+}
+
+.overlook-pin:hover {
+  background: #222c37;
+}
+
+.overlook-pin::after {
+  content: '';
+  position: absolute;
+  bottom: -7px;
+  left: 50%;
+  transform: translateX(-50%) rotate(45deg);
+  width: 11px;
+  height: 11px;
+  background: rgba(18, 23, 29, 0.9);
+  border-right: 1.5px solid var(--accent);
+  border-bottom: 1.5px solid var(--accent);
+}
+
+.ov-pin-title {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: #fef3c7;
+  white-space: nowrap;
+}
+
+.ov-pin-sub {
+  font-size: 10.5px;
+  color: var(--text-sub);
+  white-space: nowrap;
+}
+
+.overlook-banner {
+  position: absolute;
+  top: 102px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 8px 18px;
+  background: rgba(18, 23, 29, 0.86);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  border-radius: 99px;
+  z-index: 25;
+  pointer-events: none;
+  text-align: center;
+}
+
+.ov-kicker {
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+}
+
+/* Collapsible Right-Side Recon Drawer */
 .triage-drawer {
   position: absolute;
-  top: 62px;
-  left: 10px;
-  width: 306px;
-  max-height: calc(100dvh - 208px);
+  top: 60px;
+  right: 10px;
+  width: 316px;
+  max-height: calc(100dvh - 180px);
   display: flex;
   flex-direction: column;
   background: var(--hud-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
   border: 1px solid var(--hud-border);
-  border-radius: 12px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  border-radius: 14px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.34);
   padding: 11px 12px;
-  z-index: 26;
+  z-index: 28;
   overflow: hidden;
   transition: opacity 0.18s ease, transform 0.18s ease;
 }
@@ -248,7 +434,7 @@ body {
 .triage-drawer.closed {
   opacity: 0;
   pointer-events: none;
-  transform: translateX(-14px);
+  transform: translateX(16px);
 }
 
 .drawer-head {
@@ -286,7 +472,7 @@ body {
 }
 
 .stat-box {
-  background: rgba(0, 0, 0, 0.3);
+  background: rgba(0, 0, 0, 0.32);
   padding: 5px 6px;
   border-radius: 6px;
 }
@@ -307,7 +493,7 @@ body {
 }
 
 .weather-strip {
-  background: rgba(0, 0, 0, 0.26);
+  background: rgba(0, 0, 0, 0.28);
   border-radius: 8px;
   padding: 7px 9px;
   margin-bottom: 8px;
@@ -399,6 +585,56 @@ body {
   border-radius: 2px;
 }
 
+.drawer-style-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.style-pills {
+  display: inline-flex;
+  background: rgba(0, 0, 0, 0.35);
+  padding: 2px;
+  border-radius: 7px;
+}
+
+.style-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-sub);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 4px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.style-btn.active {
+  background: var(--hud-hover);
+  color: #fff;
+}
+
+.drawer-profile-wrap {
+  background: rgba(0, 0, 0, 0.28);
+  border-radius: 8px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+}
+
+.profile-box {
+  width: 100%;
+  height: 56px;
+}
+
+#profile-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+}
+
 .hotspots-head {
   display: flex;
   align-items: center;
@@ -407,7 +643,7 @@ body {
   font-weight: 700;
   letter-spacing: 0.05em;
   color: var(--text-dim);
-  margin-bottom: 6px;
+  margin-bottom: 5px;
 }
 
 .hs-hint {
@@ -422,16 +658,6 @@ body {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  padding-right: 2px;
-}
-
-.hotspot-list::-webkit-scrollbar {
-  width: 4px;
-}
-
-.hotspot-list::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.2);
-  border-radius: 2px;
 }
 
 .hotspot-item {
@@ -452,7 +678,7 @@ body {
 
 .hotspot-item.active {
   border-color: var(--accent);
-  background: rgba(229, 142, 38, 0.16);
+  background: rgba(245, 158, 11, 0.16);
 }
 
 .hs-top {
@@ -500,60 +726,84 @@ body {
   font-weight: 600;
 }
 
-/* Bottom HUD & Scrub Bar */
+/* Diegetic Bottom Riding HUD (BikeNYC-Style Radar + Street Name + Compact Controls) */
 .bottom-hud {
   position: absolute;
-  left: 10px;
-  right: 10px;
-  bottom: 10px;
+  left: 14px;
+  right: 14px;
+  bottom: 18px;
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-  z-index: 25;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  z-index: 26;
   pointer-events: none;
 }
 
-.telemetry-bar,
-.dock-card {
+.radar-cluster {
+  display: flex;
+  align-items: flex-end;
+  gap: 11px;
   pointer-events: auto;
 }
 
-.telemetry-bar {
-  align-self: flex-end;
-  max-width: 100%;
+.radar-wrap {
+  padding: 0;
+  margin: 0;
+  width: 118px;
+  height: 118px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+  filter: drop-shadow(0 10px 24px rgba(0, 0, 0, 0.38));
+  transition: transform 0.16s ease;
+  flex-shrink: 0;
+}
+
+.radar-wrap:hover {
+  transform: scale(1.04);
+}
+
+#radar-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.street-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-bottom: 4px;
+}
+
+.street-pill {
   display: inline-flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 6px 10px;
-  padding: 5px 11px;
+  gap: 8px;
+  padding: 6px 12px;
   background: var(--hud-bg);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
   border: 1px solid var(--hud-border);
   border-radius: 99px;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
 }
 
-.tele-main {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  flex-wrap: wrap;
-}
-
-.tele-km {
-  font-weight: 700;
-  font-size: 12px;
+.street-name {
+  font-size: 13.5px;
+  font-weight: 800;
   color: #fff;
-}
-
-.tele-item {
-  font-size: 11.5px;
-  color: var(--text-sub);
+  letter-spacing: -0.01em;
+  max-width: 210px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tele-surf-pill {
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 700;
   padding: 2px 8px;
   border-radius: 99px;
@@ -561,119 +811,162 @@ body {
   color: #0d1510;
 }
 
-.tele-bailout {
+.nav-pill-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 11px;
+  background: rgba(18, 24, 30, 0.76);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 99px;
+}
+
+.nav-cue {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--accent-green);
+}
+
+.tele-item {
   font-size: 11px;
-  color: var(--text-dim);
-}
-
-.tele-tags {
-  display: flex;
-  gap: 4px;
-}
-
-.osm-chip {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: rgba(0, 0, 0, 0.35);
   color: var(--text-sub);
 }
 
-.dock-card {
-  background: var(--hud-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid var(--hud-border);
-  border-radius: 12px;
-  padding: 7px 11px 8px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.26);
+.action-cluster {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  pointer-events: auto;
 }
 
-.dock-controls {
+.key-hints {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 5px;
+  gap: 6px;
 }
 
-.cam-pills {
+.kbd-pill {
   display: inline-flex;
-  background: rgba(0, 0, 0, 0.35);
-  padding: 2px;
-  border-radius: 7px;
-}
-
-.cam-btn {
-  border: none;
-  background: transparent;
-  color: var(--text-sub);
-  font-family: var(--font-sans);
-  font-size: 11.5px;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 9px;
+  background: rgba(18, 24, 30, 0.72);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  font-size: 11px;
   font-weight: 600;
-  padding: 5px 10px;
-  border-radius: 5px;
-  cursor: pointer;
-  white-space: nowrap;
+  color: var(--text-sub);
 }
 
-.cam-btn.active {
+kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: #fff;
+  background: rgba(255, 255, 255, 0.15);
+  border-radius: 4px;
+}
+
+.touch-pad {
+  display: none;
+  gap: 5px;
+}
+
+.touch-btn {
+  height: 36px;
+  min-width: 38px;
+  padding: 0 10px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(18, 24, 30, 0.85);
+  color: #fff;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: 9px;
+  user-select: none;
+}
+
+.touch-btn.touch-go {
   background: var(--accent);
   color: #101418;
-  font-weight: 700;
+  border-color: transparent;
 }
 
 .ride-actions {
   display: flex;
   align-items: center;
   gap: 6px;
+  padding: 5px 7px;
+  background: var(--hud-bg);
+  backdrop-filter: blur(14px);
+  border: 1px solid var(--hud-border);
+  border-radius: 11px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+}
+
+.btn-bell {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.16);
+  color: #fde68a;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.btn-bell:hover {
+  background: rgba(245, 158, 11, 0.28);
 }
 
 .btn-ride {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 29px;
+  height: 30px;
   padding: 0 12px;
-  border: 1px solid rgba(255, 255, 255, 0.2);
+  border: 1px solid rgba(255, 255, 255, 0.18);
   background: var(--hud-elevated);
   color: #fff;
   font-family: var(--font-sans);
   font-size: 12px;
   font-weight: 700;
-  border-radius: 6px;
+  border-radius: 7px;
   cursor: pointer;
   white-space: nowrap;
 }
 
+.btn-ride.playing {
+  background: var(--accent-green);
+  color: #0b1612;
+  border-color: transparent;
+}
+
 .btn-speed {
-  height: 29px;
+  height: 30px;
   padding: 0 8px;
   border: 1px solid var(--hud-border);
   background: transparent;
   color: var(--text-sub);
   font-size: 11.5px;
-  border-radius: 6px;
+  border-radius: 7px;
   cursor: pointer;
-}
-
-.profile-box {
-  width: 100%;
-  height: 62px;
-}
-
-#profile-canvas {
-  display: block;
-  width: 100%;
-  height: 100%;
-  cursor: crosshair;
 }
 
 /* Loading Banner & Dropzone */
 .loading-banner {
   position: absolute;
-  top: 64px;
+  top: 102px;
   left: 50%;
   transform: translateX(-50%);
   display: inline-flex;
@@ -729,48 +1022,6 @@ body {
   color: var(--accent);
 }
 
-/* Mobile Portrait Polish (iPhone ~360-430px wide) */
-@media (max-width: 720px) {
-  .brand-name {
-    display: none;
-  }
-  .style-btn[data-style='golden'] {
-    display: none;
-  }
-  .top-bar {
-    flex-wrap: wrap;
-    row-gap: 6px;
-  }
-  .top-left {
-    flex: 1 1 100%;
-  }
-  .route-picker {
-    max-width: none;
-  }
-  .top-right {
-    flex: 1 1 100%;
-    justify-content: space-between;
-  }
-  .triage-drawer {
-    top: 100px;
-  }
-  .tele-tags,
-  .tele-bailout {
-    display: none;
-  }
-  .telemetry-bar {
-    align-self: stretch;
-    justify-content: center;
-    border-radius: 10px;
-  }
-  .triage-drawer {
-    left: 10px;
-    right: 10px;
-    width: auto;
-    max-height: calc(100dvh - 216px);
-  }
-}
-
 /* Landmark labels over the 3D view */
 .landmark-layer {
   position: absolute;
@@ -799,32 +1050,84 @@ body {
   content: '';
   position: absolute;
   left: 50%;
-  top: 100%;
-  width: 1px;
-  height: 14px;
-  background: rgba(255, 255, 255, 0.7);
+  bottom: -5px;
+  width: 2px;
+  height: 5px;
+  background: rgba(16, 21, 26, 0.78);
 }
 
 .landmark-dist {
-  color: #aab6c1;
   font-size: 10.5px;
+  color: #c2ccd6;
 }
 
 .map-credits {
   position: absolute;
   right: 12px;
-  bottom: 0;
-  z-index: 30;
-  line-height: 10px;
-  max-width: calc(100vw - 16px);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: rgba(255, 255, 255, 0.82);
+  bottom: 2px;
+  z-index: 24;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(16, 21, 26, 0.48);
+  color: #b5c0ca;
   font-size: 9.5px;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
+  line-height: 1.4;
 }
 
 .map-credits a {
   color: inherit;
+  text-decoration: none;
+}
+
+/* Mobile Portrait Polish */
+@media (max-width: 780px) {
+  .brand-name,
+  .key-hints,
+  #btn-places {
+    display: none;
+  }
+  .touch-pad {
+    display: inline-flex;
+  }
+  .top-bar {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .top-left {
+    flex: 1 1 100%;
+  }
+  .route-picker {
+    max-width: none;
+  }
+  .top-right {
+    flex: 1 1 100%;
+    justify-content: space-between;
+  }
+  .hood-bar {
+    top: 96px;
+  }
+  .triage-drawer {
+    top: 132px;
+    left: 10px;
+    right: 10px;
+    width: auto;
+    max-height: calc(100dvh - 265px);
+  }
+  .radar-wrap {
+    width: 88px;
+    height: 88px;
+  }
+  .street-name {
+    max-width: 128px;
+    font-size: 12px;
+  }
+  .bottom-hud {
+    left: 8px;
+    right: 8px;
+    bottom: 14px;
+    flex-wrap: wrap;
+  }
+  .btn-bell span {
+    display: none;
+  }
 }

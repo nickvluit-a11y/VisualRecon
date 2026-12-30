@@ -65,6 +65,7 @@ export class Vegetation {
       m.dispose();
     }
     this.meshes = [];
+    this.pool?.clear();
     this.trees = [];
     if (this.grass) {
       this.group.remove(this.grass);
@@ -81,7 +82,7 @@ export class Vegetation {
     this.groundY = groundY;
     this.terrain = terrain;
     const taken = new Set();
-    const limit = this.software ? 1600 : this.phone ? 5000 : 11000;
+    const limit = this.software ? 1100 : this.phone ? 1800 : 5200;
     const halfW = terrain.widthM * 0.49;
     const halfD = terrain.depthM * 0.49;
 
@@ -163,13 +164,17 @@ export class Vegetation {
     }
   }
 
-  /** Close-up models near the rider, light ones further away. */
+  /** Close-up models near the rider, light ones further away, culling distant unseen trees. */
   updateLod(px, pz, force = false) {
     if (!force && this.lastLod && Math.hypot(px - this.lastLod[0], pz - this.lastLod[1]) < 22) return;
     this.lastLod = [px, pz];
+    const nearDist = this.software ? 45 : this.phone ? 50 : NEAR_M;
+    const maxDrawDist = this.software ? 380 : this.phone ? 420 : 760;
     const groups = new Map();
     for (const t of this.trees) {
-      const near = Math.hypot(t.x - px, t.z - pz) < (this.software ? 45 : this.phone ? 55 : NEAR_M);
+      const dist = Math.hypot(t.x - px, t.z - pz);
+      if (dist > maxDrawDist) continue;
+      const near = dist < nearDist;
       const k = `${t.kind}:${near ? 1 : 0}`;
       if (!groups.has(k)) groups.set(k, []);
       groups.get(k).push(t);
@@ -194,7 +199,7 @@ export class Vegetation {
           this.meshes = this.meshes.filter((m) => !pair.includes(m));
         }
         const { woodGeo, foliageGeo } = this.proto(kind, Number(detail));
-        const cap = Math.min(total[kind], Math.ceil(list.length * 1.4) + 24);
+        const cap = Math.min(total[kind], Math.ceil(list.length * 1.3) + 16);
         const bark = kind === 'birch' ? this.mats.birch : kind === 'pine' ? this.mats.pineBark : this.mats.bark;
         pair = [new THREE.InstancedMesh(woodGeo, bark, cap), new THREE.InstancedMesh(foliageGeo, conifer ? this.mats.needle : this.mats.leaf, cap)];
         for (const m of pair) {
@@ -230,9 +235,11 @@ export class Vegetation {
   }
 
   updateGrass(px, pz, force = false) {
+    // Skip rural grass-tuft carpet on paved urban city packs (parks already have trees & lush turf!)
+    if (this.terrain?.isCityPack) return;
     if (!force && this.lastGrass && Math.hypot(px - this.lastGrass[0], pz - this.lastGrass[1]) < 5) return;
     this.lastGrass = [px, pz];
-    const max = this.software ? 1500 : this.phone ? 3000 : 9000;
+    const max = this.software ? 1500 : this.phone ? 2400 : 7500;
     if (!this.grass) {
       this.grass = new THREE.InstancedMesh(this.tuftGeo, this.mats.grass, max);
       this.grass.frustumCulled = false;
@@ -240,8 +247,8 @@ export class Vegetation {
       this.grass.userData.noAO = true;
       this.group.add(this.grass);
     }
-    const R = this.software ? 18 : this.phone ? 24 : 38;
-    const S = this.software ? 0.95 : 0.7;
+    const R = this.software ? 18 : this.phone ? 22 : 34;
+    const S = this.software ? 0.95 : 0.72;
     const dummy = this._dummy || (this._dummy = new THREE.Object3D());
     const col = new THREE.Color();
     let n = 0;
@@ -256,16 +263,16 @@ export class Vegetation {
         const z = (gz + h2 - 0.5) * S;
         const d = Math.hypot(x - px, z - pz);
         if (d > R || hash(gx, gz, 3) < (d / R) ** 2 * 0.8) continue;
+        const town = this.occ.inPolygon('urban', x, z);
+        if (town) continue;
         const c = this.terrain.sampleColorAtWorld(x, z);
-        const green = !c.valid || c.g > c.r * 0.97;
+        const green = c.valid && c.g > c.r * 0.97;
         const wood = this.occ.inPolygon('wood', x, z);
         if (!green && !wood) continue;
         if (this.occ.nearSegment('road', x, z, 0.15) || this.occ.nearSegment('paved', x, z, 0.2)) continue;
         if (this.occ.inPolygon('building', x, z, 0.3) || this.occ.inPolygon('water', x, z, 0) || this.occ.nearSegment('water', x, z, 0) || this.occ.nearSegment('rail', x, z, 0.4)) continue;
-        // Short lawn in town, taller and rougher in the countryside
-        const town = this.occ.inPolygon('urban', x, z);
         const wild = smoothNoise(x * 0.18, z * 0.18);
-        const s = town ? 0.26 + h1 * 0.14 : 0.34 + wild * 0.4 + h2 * 0.18;
+        const s = 0.34 + wild * 0.4 + h2 * 0.18;
         const grow = 1 - Math.max(0, d / R - 0.7) * 2.4;
         dummy.position.set(x, this.groundY(x, z) + 0.01, z);
         dummy.scale.set(s * 1.25, s * grow * (wood ? 0.8 : 1), s * 1.25);

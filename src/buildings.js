@@ -5,6 +5,7 @@ import * as THREE from 'three';
 import { cleanRing, findTerraces, guessEaveHeight, planRoof, pointInRing, signedArea } from './roofs.js';
 import { createFacadeMaterial, createRoofMaterial, createTrimMaterial } from './materials.js';
 import { rdToWgs84, wgs84ToRd } from './rd.js';
+import { isMobileOrLowMemDevice } from './terrain.js';
 
 const CELL = 150;
 export const WALL = { NORMAL: 0, GABLE: 1, DORMER: 2, PLAIN: 3, CHURCH: 4 };
@@ -167,16 +168,16 @@ const ZINC = [0.3, 0.32, 0.34];
 const DARK = [0.07, 0.075, 0.08];
 
 export class BuildingField {
-  constructor({ terrain, exag, maxBuildings = 8500 }) {
+  constructor({ terrain, exag, maxBuildings = 8500, uNight = { value: 0 } }) {
     this.terrain = terrain;
     this.exag = exag;
     this.maxBuildings = maxBuildings;
     this.group = new THREE.Group();
-    this.mats = { wall: createFacadeMaterial(), roof: createRoofMaterial(), trim: createTrimMaterial() };
+    this.mats = { wall: createFacadeMaterial(uNight), roof: createRoofMaterial(), trim: createTrimMaterial() };
     this.cells = new Map(); // key -> { records, bag, meshes }
     this.finder = new Map(); // 40 m grid of records, to match 3DBAG buildings
-    this.wallGrid = new Map(); // 12 m grid of walls near the route, keeps the camera out of houses
-    this.excluded = []; // spots drawn by something else, such as windmills
+    this.wallGrid = new Map(); // 12 m grid of walls for free-roam collisions, camera & shopfronts
+    this.excluded = []; // spots drawn by something else, such as windmills or Domtoren
     this.bagCount = 0;
   }
 
@@ -196,6 +197,7 @@ export class BuildingField {
       return [w.x, -w.z];
     });
     const houses = [];
+    const seenCentroids = new Map();
     for (const b of source.slice(0, this.maxBuildings)) {
       let ring = cleanRing(toPlan(b.outer));
       if (ring.length < 3) continue;
@@ -205,6 +207,16 @@ export class BuildingField {
       const cx = ring.reduce((s, p) => s + p[0], 0) / ring.length;
       const cn = ring.reduce((s, p) => s + p[1], 0) / ring.length;
       if (excluded.some((e) => Math.hypot(e.x - cx, e.z + cn) < e.r)) continue;
+
+      // Skip coplanar duplicate MVT building + building:part footprints so walls never z-fight!
+      const cKey = `${Math.floor(cx / 8)}:${Math.floor(cn / 8)}`;
+      const bucket = seenCentroids.get(cKey) || [];
+      if (bucket.some((o) => Math.hypot(o.cx - cx, o.cn - cn) < 1.3 && Math.abs(o.area - area) / Math.max(area, 1) < 0.12 && Math.abs(o.minH - (b.minHeightM || 0)) < 0.4)) {
+        continue;
+      }
+      bucket.push({ cx, cn, area, minH: b.minHeightM || 0 });
+      seenCentroids.set(cKey, bucket);
+
       houses.push({
         ring,
         holes: (b.holes || []).map(toPlan).filter((h) => h.length >= 3),
@@ -222,7 +234,7 @@ export class BuildingField {
         minHeightM: b.minHeightM || 0,
         isPart: b.minHeightM > 0,
         near: (b.distToRouteM ?? 0) < 45,
-        detail: (b.distToRouteM ?? 0) < 260,
+        detail: (b.distToRouteM ?? 0) < (isMobileOrLowMemDevice() ? 150 : 240),
         seed: fract(Math.sin(cx * 12.9898 + cn * 78.233) * 43758.5453),
         dead: false,
       });
@@ -305,10 +317,18 @@ export class BuildingField {
     const kind = church ? WALL.CHURCH : h.isPart || h.area < 20 || h.type === 'tower' ? WALL.PLAIN : WALL.NORMAL;
 
     const uvBase = Math.min(hi, y0 + 0.3);
+    const hasGroundCornice = h.detail && kind === WALL.NORMAL && roof.eaveM > 6.8 && h.area > 35;
     const wallRing = (r) => r.forEach((p, i) => {
       const q = r[(i + 1) % r.length];
       g.wallQuad(p, q, y0, top, roof.eaveM, seed, kind, wallCol, uvBase);
-      if (h.near && !h.registered) this.addToWallGrid(h, p, q, top);
+      if ((h.near || h.detail) && !h.registered) this.addToWallGrid(h, p, q, top);
+      if (hasGroundCornice && !(h.partyEdges && h.partyEdges.has(i))) {
+        const l = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1;
+        if (l >= 3.2) {
+          const cy = uvBase + 3.16;
+          g.trimStrip([p[0], cy, -p[1]], [q[0], cy, -q[1]], [((q[1] - p[1]) / l) * 0.11, 0, ((q[0] - p[0]) / l) * 0.11], 0.16, WHITE);
+        }
+      }
     });
     wallRing(ring);
     holes.forEach((r) => wallRing(signedArea(r) > 0 ? [...r].reverse() : r));
@@ -397,6 +417,8 @@ export class BuildingField {
     if (e1 === 'hip') g.trimStrip(b, c, w3(r, 0.1), 0.14, ZINC);
 
     const kind = /church|cathedral|chapel/.test(h.type) ? WALL.PLAIN : WALL.GABLE;
+    const isHistoricTownhouse = h.detail && (!h.year || h.year < 1928) && kind === WALL.GABLE;
+
     const gable = (p, q, apex, e, dir) => {
       if (e !== 'gable' && e !== 'party') return;
       const n = [dir[0], 0, -dir[1]];
@@ -404,10 +426,37 @@ export class BuildingField {
       const v = yE - uvBase;
       g.wallTri(P(p, yE), P(q, yE), P(apex, yR), n, [[0, v], [len, v], [len / 2, v + riseM]], len, v, seed, kind, wallCol);
       if (e === 'gable' && h.detail) {
-        const o = w3(dir, 0.03);
-        const lo1 = e === e0 && dir[0] === -r[0] && dir[1] === -r[1] ? [a, d, r0] : [b, c, r1];
-        g.trimStrip(lo1[0], lo1[2], o, 0.17, WHITE);
-        g.trimStrip(lo1[1], lo1[2], o, 0.17, WHITE);
+        // Authentic Dutch Stepped Gable (Trapgevel) & Timber Hoisting Beam (Hijsbalk) on narrow historic houses!
+        if (isHistoricTownhouse && len >= 3.5 && len <= 9.2 && riseM >= 1.8 && fract(h.seed * 17.3) > 0.38) {
+          const steps = 3;
+          const across = unit(p, q);
+          const stepCol = wallCol;
+          for (let s = 0; s < steps; s++) {
+            const t0 = (s / steps) * 0.5;
+            const t1 = ((s + 1) / steps) * 0.5;
+            const yTopStep = yE + ((s + 1) / steps) * riseM + 0.28;
+            const yBotStep = yE + (s / steps) * riseM;
+            // Left step merlon + white sandstone coping cap
+            const lA = add(p, across, len * t0);
+            const lB = add(p, across, len * t1);
+            g.wallQuad(lA, lB, yBotStep, yTopStep, 1, seed, WALL.PLAIN, stepCol);
+            g.trimStrip(P(lA, yTopStep + 0.04), P(lB, yTopStep + 0.04), w3(dir, 0.08), 0.11, WHITE);
+            // Right step merlon + white sandstone coping cap
+            const rA = add(q, across, -len * t1);
+            const rB = add(q, across, -len * t0);
+            g.wallQuad(rA, rB, yBotStep, yTopStep, 1, seed, WALL.PLAIN, stepCol);
+            g.trimStrip(P(rA, yTopStep + 0.04), P(rB, yTopStep + 0.04), w3(dir, 0.08), 0.11, WHITE);
+          }
+          // Protruding Dutch timber hoisting beam (hijsbalk) just below the gable peak
+          const beamBase = P(apex, yR - 0.38);
+          const beamTip = [beamBase[0] + dir[0] * 0.62, beamBase[1], beamBase[2] - dir[1] * 0.62];
+          g.trimStrip(beamBase, beamTip, [across[0] * 0.07, 0, -across[1] * 0.07], 0.13, DARK);
+        } else {
+          const o = w3(dir, 0.03);
+          const lo1 = e === e0 && dir[0] === -r[0] && dir[1] === -r[1] ? [a, d, r0] : [b, c, r1];
+          g.trimStrip(lo1[0], lo1[2], o, 0.17, WHITE);
+          g.trimStrip(lo1[1], lo1[2], o, 0.17, WHITE);
+        }
       }
     };
     gable(D, A, m0, e0, [-r[0], -r[1]]);
@@ -645,7 +694,7 @@ export class BagStreamer {
   }
 
   pump() {
-    while (this.active < 2 && this.queue.length && !this.stopped) {
+    while (this.active < 1 && this.queue.length && !this.stopped) {
       const c = this.queue.shift();
       this.active++;
       this.state.set(c.key, 'loading');

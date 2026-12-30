@@ -58,17 +58,32 @@ const vertexColorMat = () => new THREE.MeshStandardMaterial({ vertexColors: true
 export function buildWater({ recon, project, groundY, occ, terrain, uTime }) {
   const group = new THREE.Group();
   const mat = createWaterMaterial(uTime);
-  const LIFT = 0.05;
+  const isCity = Boolean(recon?.isCityPack);
+  const hasUrbanBlocks = (recon?.urbanPolys?.length || 0) > 0 && terrain.maxEle - terrain.minEle < 28;
+  // In historic Utrecht Centrum, canals sit ~1.35m sunken for two-level wharves; flat urban canal cities sit ~0.38m below street quays
+  const WATER_OFFSET_Y = isCity ? -1.35 : hasUrbanBlocks ? -0.35 : 0.05;
   const halfW = terrain.widthM / 2;
   const halfD = terrain.depthM / 2;
   const maxEdge = Math.max(9, terrain.cellM * 1.2);
   const banks = new Colored();
+  const BRICK_QUAY = [0.36, 0.21, 0.16];
+  const WHARF_STONE = [0.34, 0.33, 0.31];
+  const CELLAR_DOOR = [0.07, 0.09, 0.08];
+  const RAIL_IRON = [0.09, 0.11, 0.12];
+
+  const canalBikeSpots = [];
+  const houseboatSpots = [];
+  let bankCounter = 0;
 
   const bank = (a, b, side) => {
     const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
-    const steps = Math.ceil(len / 3.5);
+    if (len < 0.8) return;
+    const steps = Math.max(1, Math.ceil(len / 3.8));
+    // Unit vector pointing outward from water onto the bank
     const ox = ((b[1] - a[1]) / (len || 1)) * side;
     const oz = (-(b[0] - a[0]) / (len || 1)) * side;
+    const segYaw = Math.atan2(b[0] - a[0], b[1] - a[1]);
+
     for (let i = 0; i < steps; i++) {
       const at = (t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
       const p = at(i / steps);
@@ -76,18 +91,86 @@ export function buildWater({ recon, project, groundY, occ, terrain, uTime }) {
       const mx = (p[0] + q[0]) / 2;
       const mz = (p[1] + q[1]) / 2;
       if (Math.abs(mx) > halfW || Math.abs(mz) > halfD) continue;
-      if (occ.nearSegment('road', mx, mz, 0.4)) continue;
-      const town = occ.inPolygon('building', mx, mz, 6) || occ.inPolygon('urban', mx, mz);
+      if (!isCity && occ.nearSegment('road', mx, mz, 0.35)) continue;
+      const town = isCity || occ.inPolygon('building', mx, mz, 10) || occ.inPolygon('urban', mx, mz);
       const V = (s, off, y) => {
         const x = s[0] + ox * off;
         const z = s[1] + oz * off;
         return [x, groundY(x, z) + y, z];
       };
       if (town) {
-        const n = [-ox, 0, -oz];
-        banks.quad(V(p, 0, 0), V(q, 0, 0), V(q, 0, 0.42), V(p, 0, 0.42), n, STONE);
-        banks.quad(V(p, 0, 0.42), V(q, 0, 0.42), V(q, 0.45, 0.42), V(p, 0.45, 0.42), [0, 1, 0], COPING);
-        banks.quad(V(p, 0.45, 0.42), V(q, 0.45, 0.42), V(q, 1.6, 0.02), V(p, 1.6, 0.02), [0, 1, 0], GRASS_TOP);
+        bankCounter++;
+        const n = [-ox, 0, -oz]; // Facing toward canal water
+        if (isCity) {
+          // Authentic Utrecht Two-Level Wharf Canal (Oudegracht / Nieuwegracht):
+          // 1) Lower water-edge masonry wall (-1.45m .. -0.95m)
+          banks.quad(V(p, 0, -1.48), V(q, 0, -1.48), V(q, 0, -0.96), V(p, 0, -0.96), n, STONE);
+          // 2) Sunken waterside stone wharf terrace (werf, 0 .. 1.55m recessed, at y = -0.96m)
+          banks.quad(V(p, 0, -0.96), V(q, 0, -0.96), V(q, 1.55, -0.94), V(p, 1.55, -0.94), [0, 1, 0], WHARF_STONE);
+          // 3) Historic brick upper quay wall rising from wharf (-0.94m) to street level (+0.14m)
+          banks.quad(V(p, 1.55, -0.96), V(q, 1.55, -0.96), V(q, 1.55, 0.14), V(p, 1.55, 0.14), n, BRICK_QUAY);
+          // Dark recessed werfkelder (wharf cellar) doorway every other bay!
+          if (bankCounter % 2 === 0 && len / steps >= 2.2) {
+            const c0 = at((i + 0.24) / steps);
+            const c1 = at((i + 0.76) / steps);
+            banks.quad(V(c0, 1.52, -0.94), V(c1, 1.52, -0.94), V(c1, 1.52, -0.14), V(c0, 1.52, -0.14), n, CELLAR_DOOR);
+          }
+          // 4) Bluestone street-level coping + cast-iron Dutch canal railing along street edge!
+          banks.quad(V(p, 1.5, 0.14), V(q, 1.5, 0.14), V(q, 2.05, 0.11), V(p, 2.05, 0.11), [0, 1, 0], COPING);
+          const rA = V(p, 1.62, 0.14);
+          const rB = V(q, 1.62, 0.14);
+          if (!occ.nearSegment('road', mx + ox * 1.6, mz + oz * 1.6, -0.8)) {
+            banks.beam([rA[0], rA[1] + 0.86, rA[2]], [rB[0], rB[1] + 0.86, rB[2]], 0.05, 0.045, RAIL_IRON);
+            banks.beam([rA[0], rA[1] + 0.46, rA[2]], [rB[0], rB[1] + 0.46, rB[2]], 0.035, 0.035, RAIL_IRON);
+            banks.beam([rA[0] - 0.02, rA[1], rA[2]], [rA[0] + 0.02, rA[1], rA[2]], 0.05, 0.9, RAIL_IRON);
+
+            // Lock parked Dutch omafietsen along the canal railing!
+            if (bankCounter % 5 === 0 && canalBikeSpots.length < 220) {
+              const bx = mx + ox * 1.92;
+              const bz = mz + oz * 1.92;
+              if (!occ.inPolygon('building', bx, bz, 0.6) && !occ.inPolygon('water', bx, bz, 0.4)) {
+                canalBikeSpots.push({ x: bx, y: groundY(bx, bz) + 0.11, z: bz, rotY: segYaw });
+              }
+            }
+          }
+          // Moored Dutch houseboats (woonboten) along wide outer Singel canals
+          if (bankCounter % 31 === 0 && houseboatSpots.length < 26) {
+            const hx = mx - ox * 3.1;
+            const hz = mz - oz * 3.1;
+            if (occ.inPolygon('water', hx, hz) && occ.inPolygon('water', hx - ox * 2.5, hz - oz * 2.5)) {
+              houseboatSpots.push({ x: hx, y: groundY(hx, hz) + WATER_OFFSET_Y, z: hz, rotY: segYaw });
+            }
+          }
+        } else {
+          // Classic Amsterdam / European Brick Canal Quay Wall, Bluestone Coping, Cast-Iron Railing & Houseboats!
+          const wBot = WATER_OFFSET_Y - 0.25;
+          banks.quad(V(p, 0, wBot), V(q, 0, wBot), V(q, 0, 0.26), V(p, 0, 0.26), n, BRICK_QUAY);
+          banks.quad(V(p, 0, 0.26), V(q, 0, 0.26), V(q, 0.58, 0.14), V(p, 0.58, 0.14), [0, 1, 0], COPING);
+          banks.quad(V(p, 0.58, 0.14), V(q, 0.58, 0.14), V(q, 1.45, 0.04), V(p, 1.45, 0.04), [0, 1, 0], WHARF_STONE);
+
+          if (!occ.nearSegment('road', mx + ox * 0.3, mz + oz * 0.3, 0.2)) {
+            const rA = V(p, 0.22, 0.24);
+            const rB = V(q, 0.22, 0.24);
+            banks.beam([rA[0], rA[1] + 0.82, rA[2]], [rB[0], rB[1] + 0.82, rB[2]], 0.048, 0.042, RAIL_IRON);
+            banks.beam([rA[0], rA[1] + 0.44, rA[2]], [rB[0], rB[1] + 0.44, rB[2]], 0.032, 0.032, RAIL_IRON);
+            banks.beam([rA[0] - 0.02, rA[1], rA[2]], [rA[0] + 0.02, rA[1], rA[2]], 0.048, 0.86, RAIL_IRON);
+
+            if (bankCounter % 6 === 0 && canalBikeSpots.length < 180) {
+              const bx = mx + ox * 0.65;
+              const bz = mz + oz * 0.65;
+              if (!occ.inPolygon('building', bx, bz, 0.6) && !occ.inPolygon('water', bx, bz, 0.4)) {
+                canalBikeSpots.push({ x: bx, y: groundY(bx, bz) + 0.11, z: bz, rotY: segYaw });
+              }
+            }
+          }
+          if (bankCounter % 28 === 0 && houseboatSpots.length < 24) {
+            const hx = mx - ox * 3.0;
+            const hz = mz - oz * 3.0;
+            if (occ.inPolygon('water', hx, hz) && occ.inPolygon('water', hx - ox * 2.5, hz - oz * 2.5)) {
+              houseboatSpots.push({ x: hx, y: groundY(hx, hz) + WATER_OFFSET_Y, z: hz, rotY: segYaw });
+            }
+          }
+        }
       } else {
         const up = [-ox * 0.45, 0.89, -oz * 0.45];
         banks.quad(V(p, -0.3, 0.03), V(q, -0.3, 0.03), V(q, 0.7, 0.42), V(p, 0.7, 0.42), up, GRASS);
@@ -128,7 +211,7 @@ export function buildWater({ recon, project, groundY, occ, terrain, uTime }) {
     const p = geom.attributes.position;
     const n = new Float32Array(p.count * 3);
     for (let i = 0; i < p.count; i++) {
-      p.setY(i, groundY(p.getX(i), p.getZ(i)) + LIFT);
+      p.setY(i, groundY(p.getX(i), p.getZ(i)) + WATER_OFFSET_Y);
       n[i * 3 + 1] = 1;
     }
     geom.setAttribute('normal', new THREE.BufferAttribute(n, 3));
@@ -166,6 +249,46 @@ export function buildWater({ recon, project, groundY, occ, terrain, uTime }) {
   }
   const bm = banks.mesh(vertexColorMat());
   if (bm) group.add(bm);
+
+  // Build moored Dutch Singel houseboats (woonboten)
+  if (houseboatSpots.length) {
+    const hullGeo = new THREE.BoxGeometry(3.8, 1.15, 11.5);
+    hullGeo.translate(0, 0.35, 0);
+    const cabinGeo = new THREE.BoxGeometry(3.3, 2.05, 9.2);
+    cabinGeo.translate(0, 1.75, 0);
+    const roofGeo = new THREE.BoxGeometry(3.55, 0.16, 9.6);
+    roofGeo.translate(0, 2.82, 0);
+
+    const hullMat = new THREE.MeshStandardMaterial({ color: 0x22262b, roughness: 0.65, metalness: 0.35 });
+    const cabinMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.78 });
+    const roofMat = new THREE.MeshStandardMaterial({ color: 0x3b4046, roughness: 0.7 });
+
+    const nHb = houseboatSpots.length;
+    const mHull = new THREE.InstancedMesh(hullGeo, hullMat, nHb);
+    const mCabin = new THREE.InstancedMesh(cabinGeo, cabinMat, nHb);
+    const mRoof = new THREE.InstancedMesh(roofGeo, roofMat, nHb);
+    const dummy = new THREE.Object3D();
+    const col = new THREE.Color();
+    const cabinTones = [0xd8d2c5, 0x5c6e64, 0x735240, 0xc7ced4, 0x455566];
+
+    houseboatSpots.forEach((hb, i) => {
+      dummy.position.set(hb.x, hb.y, hb.z);
+      dummy.rotation.set(0, hb.rotY, 0);
+      dummy.updateMatrix();
+      mHull.setMatrixAt(i, dummy.matrix);
+      mCabin.setMatrixAt(i, dummy.matrix);
+      mRoof.setMatrixAt(i, dummy.matrix);
+      col.setHex(cabinTones[i % cabinTones.length]);
+      mCabin.setColorAt(i, col);
+    });
+    for (const im of [mHull, mCabin, mRoof]) {
+      im.castShadow = true;
+      im.receiveShadow = true;
+      group.add(im);
+    }
+  }
+
+  group.userData.canalBikeSpots = canalBikeSpots;
   return group;
 }
 

@@ -23,9 +23,10 @@ export function createTrimMaterial() {
 }
 
 /** Brick or plaster facades with doors, windows, sills and curtains, drawn per pixel. */
-export function createFacadeMaterial() {
+export function createFacadeMaterial(uNight = { value: 0 }) {
   const mat = new THREE.MeshStandardMaterial({ roughness: 0.85, metalness: 0.03, envMapIntensity: 1.0, side: THREE.DoubleSide });
   mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uNight = uNight;
     shader.vertexShader = `
       attribute vec2 aWallUv;
       attribute vec4 aWallMeta;
@@ -41,6 +42,7 @@ export function createFacadeMaterial() {
         vCamDist = -(modelViewMatrix * vec4(transformed, 1.0)).z;`);
 
     shader.fragmentShader = patch(`
+      uniform float uNight;
       varying vec2 vWallUv;
       varying vec4 vWallMeta;
       varying vec4 vWallCol;
@@ -48,6 +50,7 @@ export function createFacadeMaterial() {
       float pWallRough;
       float pWallMetal;
       float pWallBump;
+      vec3 pWallEmit;
       float bHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
       float bNoise(vec2 p) {
         vec2 i = floor(p), f = fract(p);
@@ -68,7 +71,10 @@ export function createFacadeMaterial() {
         if (bars > 1.5) glass *= 1.0 - box(p, vec2(0.0, sz.y * 0.68 - 0.026), vec2(sz.x, sz.y * 0.68 + 0.026), aa);
         float rnd = bHash(vec2(id, 3.7));
         vec2 q = p / sz;
+        float litRoom = step(0.52, rnd) * uNight;
+        vec3 warmLamp = mix(vec3(0.96, 0.72, 0.38), vec3(0.92, 0.84, 0.64), fract(rnd * 13.7));
         vec3 room = mix(vec3(0.030, 0.038, 0.048), vec3(0.16, 0.125, 0.085), smoothstep(0.72, 1.0, rnd));
+        room = mix(room, warmLamp * (0.55 + 0.45 * q.y), litRoom * 0.85);
         float drape = smoothstep(0.26, 0.15, min(q.x, 1.0 - q.x)) * step(0.3, rnd);
         room = mix(room, vec3(0.42, 0.41, 0.38) * (0.8 + 0.2 * sin(q.x * 90.0)), drape * 0.75);
         float blind = step(1.0 - 0.34 * fract(rnd * 9.1), q.y) * step(0.55, fract(rnd * 5.3));
@@ -76,6 +82,7 @@ export function createFacadeMaterial() {
         float reveal = smoothstep(0.0, 0.10, sz.y - p.y) * (0.55 + 0.45 * smoothstep(0.0, 0.07, p.x));
         vec3 inner = mix(frame * (0.55 + 0.45 * reveal), room * (0.55 + 0.45 * reveal), glass);
         col = mix(col, inner, hole);
+        pWallEmit = mix(pWallEmit, warmLamp * glass * litRoom * (1.0 - blind * 0.55) * 0.85, hole);
         pWallRough = mix(pWallRough, mix(0.45, 0.06, glass), hole);
         pWallMetal = mix(pWallMetal, 0.0, hole);
         pWallBump = mix(pWallBump, mix(-0.5, -1.0, glass), hole);
@@ -93,6 +100,7 @@ export function createFacadeMaterial() {
         pWallRough = 0.9;
         pWallMetal = 0.0;
         pWallBump = 0.0;
+        pWallEmit = vec3(0.0);
 
         vec3 base = vWallCol.rgb;
         // Weathering keeps large walls from looking like flat paint
@@ -210,6 +218,7 @@ export function createFacadeMaterial() {
         }
         if (isHouse || kind > 3.5) col *= 1.0 - 0.38 * smoothstep(wallH - 0.55, wallH - 0.02, vM) * step(vM, wallH + 0.02);
         diffuseColor.rgb = col;`],
+      ['#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ntotalEmissiveRadiance += pWallEmit;'],
       ['#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor = pWallRough;'],
       ['#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>\nmetalnessFactor = pWallMetal;'],
       ['#include <normal_fragment_maps>', `#include <normal_fragment_maps>

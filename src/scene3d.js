@@ -1,59 +1,103 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 
-import { SURFACE_CATEGORIES } from './recon.js';
-import { lonToTileX, latToTileY, isInsideNetherlandsInterior, loadTileBatchImages } from './terrain.js';
+import { streamOsmDetailAroundLatLon, SURFACE_CATEGORIES } from './recon.js';
+import {
+  isInsideNetherlandsInterior,
+  isMobileOrLowMemDevice,
+  latToTileY,
+  loadTileBatchImages,
+  lonToTileX,
+} from './terrain.js';
 import { createGravelCyclist } from './cyclist.js';
 import { BagStreamer, BuildingField } from './buildings.js';
 import { buildParkedCars } from './cars.js';
-import { buildWindmill, LandmarkLabels } from './landmarks.js';
+import { buildDomtoren, buildWindmill, LandmarkLabels } from './landmarks.js';
 import { GLSL_BUMP_HELPER } from './materials.js';
 import { Occupancy } from './occupancy.js';
 import { Vegetation } from './vegetation.js';
 import { Bridges, buildRails, buildWater, densify, roundCorners } from './waterways.js';
+import { createHandlebarCockpit } from './cockpit.js';
+import { computeGpxGuidance, resolveRiderStep, StreetIndex } from './citypack.js';
+import { buildParkedDutchBikes, buildShopfronts, buildStreetMarkings } from './shops.js';
+import { LivingCityTraffic } from './traffic.js';
 
 const fract = (x) => x - Math.floor(x);
+
+function pickSafeWebGLOptions(canvas) {
+  const isLean = isMobileOrLowMemDevice();
+  const candidates = isLean
+    ? [
+        { antialias: true, stencil: true, powerPreference: 'default' },
+        { antialias: false, stencil: true },
+        { antialias: false, stencil: false },
+      ]
+    : [
+        { antialias: true, stencil: true, powerPreference: 'high-performance' },
+        { antialias: true, stencil: true },
+        { antialias: true, stencil: false },
+        { antialias: false, stencil: false },
+      ];
+  for (const opts of candidates) {
+    try {
+      const probe = document.createElement('canvas');
+      const gl = probe.getContext('webgl2', opts);
+      if (gl) {
+        const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+        const gpu = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '') : '';
+        const isSw = /SwiftShader|llvmpipe|Software/i.test(gpu);
+        gl.getExtension('WEBGL_lose_context')?.loseContext?.();
+        probe.width = 0;
+        probe.height = 0;
+        return isSw ? { canvas, antialias: false, stencil: opts.stencil } : { canvas, ...opts };
+      }
+    } catch {
+      /* try next candidate */
+    }
+  }
+  return { canvas };
+}
 
 export class GravelReconScene {
   constructor(canvas, callbacks = {}) {
     this.canvas = canvas;
     this.callbacks = callbacks;
+    this.contextLost = false;
 
-    this.renderer = new THREE.WebGLRenderer({
-      canvas,
-      antialias: true,
-      stencil: true,
-      powerPreference: 'high-performance',
-    });
+    this.renderer = new THREE.WebGLRenderer(pickSafeWebGLOptions(canvas));
 
     const gl = this.renderer.getContext();
+    this.hasStencil = Boolean(gl?.getContextAttributes?.()?.stencil);
     const dbg = gl?.getExtension?.('WEBGL_debug_renderer_info');
     const gpuStr = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '') : '';
     this.isSoftwareWebGL = /SwiftShader|llvmpipe|Software/i.test(gpuStr);
 
-    // Phones get the same world with fewer blades of grass and far trees
-    this.isPhone = window.matchMedia('(pointer: coarse)').matches && Math.min(window.innerWidth, window.innerHeight) < 600;
-    this.renderer.setPixelRatio(this.isSoftwareWebGL ? 1 : Math.min(window.devicePixelRatio || 1, this.isPhone ? 1.5 : 2));
+    // Accurate mobile / tablet / iPadOS / low-RAM tier detection so WebKit never exceeds VRAM limits
+    this.isPhone = isMobileOrLowMemDevice();
+    this.renderer.setPixelRatio(
+      this.isSoftwareWebGL ? 1 : Math.min(window.devicePixelRatio || 1, this.isPhone ? 1.35 : 1.75)
+    );
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.shadowMap.enabled = !this.isSoftwareWebGL;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.02;
+    this.renderer.toneMappingExposure = 1.04;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0xb8d4ee);
     this.scene.fog = new THREE.FogExp2(0xcbdbe9, 0.00018);
 
     this.camera = new THREE.PerspectiveCamera(
-      50,
+      60,
       window.innerWidth / window.innerHeight,
-      0.35,
+      0.08,
       36000
     );
+    this.scene.add(this.camera);
+
+    // First-person BikeNYC-style 3D handlebar, gloved hands, brass bell, basket & OLED stem computer
+    this.cockpit = createHandlebarCockpit();
+    this.camera.add(this.cockpit.mesh);
 
     this.controls = new OrbitControls(this.camera, this.canvas);
     this.controls.enableDamping = true;
@@ -67,12 +111,16 @@ export class GravelReconScene {
     this.pmremGenerator.compileEquirectangularShader();
     this.envRT = null;
 
+    this.uTime = { value: 0 };
+    this.uNight = { value: 0 };
+    this.timeOfDayHours = 14.5;
+
     this._setupSkyDome();
     this._setupLights();
     this._rebuildSkyEnvironmentIBL();
-    this._setupPostProcessing();
+    this.composer = null;
+    this.gtaoPass = null;
 
-    this.uTime = { value: 0 };
     this.vegetation = new Vegetation({ software: this.isSoftwareWebGL, phone: this.isPhone, uTime: this.uTime });
     this.scene.add(this.vegetation.group);
     this.labels = new LandmarkLabels(canvas.parentElement);
@@ -89,9 +137,13 @@ export class GravelReconScene {
     this.terrain = null;
     this.route = null;
     this.recon = null;
+    this.traffic = null;
+    this.streetIndex = null;
+    this.lampBulbMat = null;
 
     this.visualStyle = 'daylight';
-    this.cameraMode = 'chase';
+    this.cameraMode = 'pov';
+    this.swoopAnim = null;
 
     this.routeCurve = null;
     this.progressU = 0;
@@ -99,6 +151,24 @@ export class GravelReconScene {
     this.chaseOrbitYaw = 0;
     this.chaseOrbitPitch = 0.21;
     this.chaseDist = 5.2;
+
+    // Free-roam + GPX unified rider physics state
+    this.rider = {
+      x: 0,
+      y: 0,
+      z: 0,
+      yaw: 0,
+      speedMps: 0,
+      steerInput: 0,
+      lean: 0,
+      slopePitch: 0,
+      streetName: 'Utrecht Centrum',
+      isBrick: false,
+      isCycleway: false,
+      navCue: '',
+      onRoute: true,
+    };
+    this.touchInput = { pedal: 0, brake: false, steer: 0 };
 
     this.cyclist = null;
     this.hotspotBeacons = [];
@@ -109,7 +179,8 @@ export class GravelReconScene {
 
     this.raycaster = new THREE.Raycaster();
     this.lastTickMs = performance.now();
-    this.activeRenderUntil = performance.now() + 4500;
+    this.activeRenderUntil = performance.now() + (this.isSoftwareWebGL ? 80 : 1200);
+    this.lastIblRebuildMs = 0;
 
     this._bindEvents();
     this._animate = this._animate.bind(this);
@@ -237,8 +308,9 @@ export class GravelReconScene {
     this.sunLight = new THREE.DirectionalLight(0xfff1da, 2.9);
     this.sunLight.position.copy(this.sunOffset);
     this.sunLight.castShadow = !this.isSoftwareWebGL;
-    this.sunLight.shadow.mapSize.width = 2048;
-    this.sunLight.shadow.mapSize.height = 2048;
+    const shadowSize = this.isPhone ? 1024 : 2048;
+    this.sunLight.shadow.mapSize.width = shadowSize;
+    this.sunLight.shadow.mapSize.height = shadowSize;
     this.sunLight.shadow.camera.near = 10;
     this.sunLight.shadow.camera.far = 550;
     this.sunLight.shadow.bias = -0.00035;
@@ -252,80 +324,38 @@ export class GravelReconScene {
 
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
-  }
 
-  /**
-   * Ground-Truth Ambient Occlusion (GTAO) Post-Processing on Hardware GPUs:
-   * Anchors every building corner, curb step, parked car, tree base, and cyclist wheel with rich contact depth!
-   */
-  _setupPostProcessing() {
-    this.composer = null;
-    if (this.isSoftwareWebGL) return;
-    try {
-      const w = window.innerWidth;
-      const h = window.innerHeight;
-      const pr = this.renderer.getPixelRatio();
-      // The canvas' own antialiasing does not apply to post-processing, so ask for it here:
-      // without `samples`, every roof line and leaf shows staircase edges.
-      const target = new THREE.WebGLRenderTarget(w * pr, h * pr, {
-        type: THREE.HalfFloatType,
-        samples: 4,
-        stencilBuffer: true,
-      });
-      const composer = new EffectComposer(this.renderer, target);
-      composer.addPass(new RenderPass(this.scene, this.camera));
-
-      const gtaoPass = new GTAOPass(this.scene, this.camera, w, h);
-      gtaoPass.output = GTAOPass.OUTPUT.Default;
-      gtaoPass.blendIntensity = 0.82;
-      // The occlusion pre-pass ignores leaf cut-outs and would draw grey squares around every tree
-      const hideLinesAndPoints = gtaoPass._overrideVisibility.bind(gtaoPass);
-      gtaoPass._overrideVisibility = () => {
-        hideLinesAndPoints();
-        this.scene.traverse((o) => {
-          if (o.userData.noAO && o.visible) {
-            o.visible = false;
-            gtaoPass._visibilityCache.push(o);
-          }
-        });
-      };
-      gtaoPass.updateGtaoMaterial({
-        radius: 0.65,
-        distanceExponent: 1.4,
-        thickness: 1.2,
-        scale: 0.9,
-        samples: 12,
-        distanceFallOff: 1.0,
-      });
-      composer.addPass(gtaoPass);
-      const output = new OutputPass();
-      // Soft leaf edges leave partial alpha behind; without this the page shows through as a white halo
-      output.material.fragmentShader = output.material.fragmentShader.replace(/}\s*$/, 'gl_FragColor.a = 1.0;\n}');
-      composer.addPass(output);
-
-      this.gtaoPass = gtaoPass;
-      this.composer = composer;
-    } catch {
-      this.composer = null;
-    }
+    // Subtle near-field fill light on the camera so 3D gloves, brass bell & handlebars keep tactile highlights in shadow/dusk
+    this.cockpitFillLight = new THREE.PointLight(0xfff5e8, 0.42, 1.65, 1.2);
+    this.cockpitFillLight.position.set(0.06, -0.02, -0.16);
+    this.camera.add(this.cockpitFillLight);
   }
 
   _bindEvents() {
+    this.canvas.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+      this.contextLost = true;
+    });
+    this.canvas.addEventListener('webglcontextrestored', () => {
+      this.contextLost = false;
+      this._rebuildSkyEnvironmentIBL();
+      this.wakeRender(2.0);
+    });
+
     window.addEventListener('resize', () => {
       const w = window.innerWidth;
       const h = window.innerHeight;
       this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
       this.renderer.setSize(w, h);
-      if (this.composer) {
-        this.composer.setSize(w, h);
-        this.gtaoPass?.setSize?.(w, h);
-      }
       this.wakeRender(1.0);
     });
 
     window.addEventListener('keydown', (e) => {
       if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
+      if (e.code === 'KeyB' && !e.repeat) {
+        this.ringBell();
+      }
       this.keys.add(e.code);
     });
     window.addEventListener('keyup', (e) => {
@@ -335,7 +365,7 @@ export class GravelReconScene {
     this.canvas.addEventListener('pointerdown', (e) => {
       this.downPtr = { x: e.clientX, y: e.clientY };
       this.lastPtr = { x: e.clientX, y: e.clientY };
-      if (this.cameraMode !== 'overview') {
+      if (this.cameraMode !== 'overview' && this.cameraMode !== 'overlook') {
         this.isPointerDragging = true;
       }
       this.wakeRender(1.0);
@@ -372,6 +402,12 @@ export class GravelReconScene {
     );
   }
 
+  ringBell() {
+    this.cockpit?.triggerBell();
+    this.traffic?.notifyBellRing(this.rider.x, this.rider.z);
+    this.wakeRender(1.8);
+  }
+
   _handleTap(e) {
     if (!this.route || !this.hotspotBeacons.length) return;
     const rect = this.canvas.getBoundingClientRect();
@@ -388,8 +424,8 @@ export class GravelReconScene {
 
   groundY = (x, z) => (this.terrain.worldXZToElevation(x, z) - this.terrain.minEle) * this.exag;
 
-  loadWorld(route, terrain, recon) {
-    this._clearWorld();
+  loadWorld(route, terrain, recon, options = {}) {
+    this._clearWorld(terrain);
     this.worldGeneration++;
 
     this.route = route;
@@ -418,40 +454,134 @@ export class GravelReconScene {
       return [(u - 0.5) * terrain.widthM, (v - 0.5) * terrain.depthM];
     };
     this.routeWorld = route.points.map((p) => this.project([p.lat, p.lon]));
+    this.streetIndex = new StreetIndex(recon.roads || [], this.project);
+
     this.roadLines = (recon.roads || []).map((r) => {
       const pts = r.coords.map(this.project);
-      const xs = pts.map((p) => p[0]);
-      const zs = pts.map((p) => p[1]);
-      return { pts, x0: Math.min(...xs), x1: Math.max(...xs), z0: Math.min(...zs), z1: Math.max(...zs) };
+      let x0 = Infinity,
+        x1 = -Infinity,
+        z0 = Infinity,
+        z1 = -Infinity;
+      for (let i = 0; i < pts.length; i++) {
+        const [px, pz] = pts[i];
+        if (px < x0) x0 = px;
+        if (px > x1) x1 = px;
+        if (pz < z0) z0 = pz;
+        if (pz > z1) z1 = pz;
+      }
+      return { pts, x0, x1, z0, z1 };
     });
     this.bridges = new Bridges(recon.roads || [], this.project, this.groundY);
     this._buildOccupancy();
 
     this._buildOrthoTerrainMesh();
-    this.worldGroup.add(
-      buildWater({ recon, project: this.project, groundY: this.groundY, occ: this.occ, terrain, uTime: this.uTime })
-    );
+    const waterGroup = buildWater({
+      recon,
+      project: this.project,
+      groundY: this.groundY,
+      occ: this.occ,
+      terrain,
+      uTime: this.uTime,
+    });
+    this.worldGroup.add(waterGroup);
+
     this._build3DStreetNetwork();
     const decks = this.bridges.buildStructures((r) => (r.isPaved ? this._sidewalkWidth(r) : 0.2));
     if (decks) this.worldGroup.add(decks);
     const rails = buildRails({ rails: recon.rails, project: this.project, groundY: this.groundY, occ: this.occ });
     if (rails) this.worldGroup.add(rails);
+
+    const leanCounts = this.isSoftwareWebGL || this.isPhone;
+
+    // Street markings: zebra crosswalks, painted Dutch bicycle stencils, manholes & autumn leaves
+    this.worldGroup.add(
+      buildStreetMarkings({
+        recon,
+        project: this.project,
+        groundY: this.groundY,
+        bridges: this.bridges,
+        occ: this.occ,
+        isSoftware: leanCounts,
+      })
+    );
+
     this._buildRouteSurfaceAndGuide();
     this._buildLandmarks();
 
-    this.buildings = new BuildingField({ terrain, exag: this.exag, maxBuildings: this.isSoftwareWebGL ? 2500 : 8500 });
-    this.buildings.load(
-      recon.buildings || [],
-      this.windmills.map((m) => ({ x: m.position.x, z: m.position.z, r: 8 }))
-    );
+    const excludedSpots = this.windmills.map((m) => ({ x: m.position.x, z: m.position.z, r: 9 }));
+    if (this.domtorenMesh) {
+      excludedSpots.push({ x: this.domtorenMesh.position.x, z: this.domtorenMesh.position.z, r: 16 });
+    }
+
+    this.buildings = new BuildingField({
+      terrain,
+      exag: this.exag,
+      maxBuildings: this.isSoftwareWebGL ? 3200 : this.isPhone ? 3600 : 8500,
+      uNight: this.uNight,
+    });
+    this.buildings.load(recon.buildings || [], excludedSpots);
     this.scene.add(this.buildings.group);
+
+    this.streamedDetailGroup = new THREE.Group();
+    this.worldGroup.add(this.streamedDetailGroup);
+    this._placedShopKeys = new Set(
+      (recon.shops || []).map((s) => `${s.name}:${s.lat.toFixed(4)}:${s.lon.toFixed(4)}`)
+    );
+    this._lastOsmStreamPos = null;
+    this._osmStreamInFlight = false;
+    this._streamedShopBatches = 0;
+
+    // Ground-floor shopfronts with 3D sloped awnings & real printed OSM shop/café names anywhere on Earth
+    if (recon.shops?.length) {
+      this.worldGroup.add(
+        buildShopfronts({
+          shops: this.isPhone ? recon.shops.slice(0, 220) : recon.shops,
+          wallGrid: this.buildings.wallGrid,
+          occ: this.occ,
+          project: this.project,
+          groundY: this.groundY,
+          uNight: this.uNight,
+        })
+      );
+    }
+
+    // Parked upright Dutch/city omafietsen along canal railings & bike racks
+    this.worldGroup.add(
+      buildParkedDutchBikes({
+        bikeParkings: recon.bikeParkings || [],
+        canalBikeSpots: waterGroup.userData.canalBikeSpots || [],
+        project: this.project,
+        groundY: this.groundY,
+        occ: this.occ,
+        maxBikes: leanCounts ? 120 : 340,
+      })
+    );
+
+    // Stream 3DBAG LoD 2.2 roofs only on desktop live-compiled Dutch GPX routes (skip on mobile & pre-compiled city packs!)
     const mid = route.points[Math.floor(route.points.length / 2)];
-    this.bag = isInsideNetherlandsInterior(mid.lat, mid.lon)
-      ? new BagStreamer(this.buildings, terrain, () => this.wakeRender(0.6))
-      : null;
+    this.bag =
+      !this.isSoftwareWebGL &&
+      !this.isPhone &&
+      !recon.isCityPack &&
+      isInsideNetherlandsInterior(mid.lat, mid.lon)
+        ? new BagStreamer(this.buildings, terrain, () => this.wakeRender(0.6))
+        : null;
 
     this._buildRoadsideMarkersAndGates();
     this._buildStreetLife();
+
+    // Living City Traffic: cycling traffic lights, moving cars, fellow Dutch cyclists & sidewalk pedestrians
+    this.traffic = new LivingCityTraffic({
+      recon,
+      project: this.project,
+      groundY: this.groundY,
+      bridges: this.bridges,
+      occ: this.occ,
+      isSoftware: leanCounts,
+      uNight: this.uNight,
+    });
+    this.worldGroup.add(this.traffic.group);
+
     this.vegetation.plant({
       recon, terrain, project: this.project, groundY: this.groundY, occ: this.occ,
       routeAt: (u) => this._routeAt(u), totalM: route.totalDistM,
@@ -460,15 +590,37 @@ export class GravelReconScene {
     this.cyclist = createGravelCyclist();
     this.worldGroup.add(this.cyclist.mesh);
 
-    this.applyVisualStyle(this.visualStyle);
+    this.setTimeOfDay(this.timeOfDayHours, true);
+    if (this.visualStyle === 'xray') this.applyVisualStyle('xray');
+
+    this.rider.streetName = route.points[0]?.osmTags?.name || route.name;
     this.progressU = 0;
     this.setProgressIndex(0);
-    this.setCameraMode('chase', true);
+
+    const initialMode = options.initialCameraMode || 'pov';
+    if (options.spawnPin) {
+      this.spawnAtLatLon(options.spawnPin.lat, options.spawnPin.lon, options.spawnPin.headingDeg, false);
+    } else {
+      this._snapRiderToOpenStreetCanyon();
+    }
+    this.setCameraMode(initialMode, true);
   }
 
-  _clearWorld() {
+  _clearWorld(nextTerrain = null) {
     this.hotspotBeacons = [];
     this.lastHdCenterKey = '';
+    this.domtorenMesh = null;
+    this.swoopAnim = null;
+    if (this._hdDebounceTimer) {
+      clearTimeout(this._hdDebounceTimer);
+      this._hdDebounceTimer = null;
+    }
+
+    if (this.traffic) {
+      this.worldGroup.remove(this.traffic.group);
+      this.traffic.dispose();
+      this.traffic = null;
+    }
 
     while (this.hdTilesGroup.children.length > 0) {
       const obj = this.hdTilesGroup.children[0];
@@ -502,6 +654,18 @@ export class GravelReconScene {
     }
     this.orthoTex?.dispose?.();
     this.xrayTex?.dispose?.();
+    // Release native 2D canvas backing stores from retiring world immediately (vital on WebKit / iOS Safari!)
+    if (this.terrain && this.terrain !== nextTerrain) {
+      if (this.terrain.orthoCanvas) {
+        this.terrain.orthoCanvas.width = 0;
+        this.terrain.orthoCanvas.height = 0;
+      }
+      if (this.terrain.xrayCanvas) {
+        this.terrain.xrayCanvas.width = 0;
+        this.terrain.xrayCanvas.height = 0;
+      }
+    }
+    this.terrain = null;
   }
 
   /**
@@ -603,19 +767,19 @@ export class GravelReconScene {
    * ground patches around the rider via chunked /api/tile-batch!
    */
   _updateHdGroundTiles(worldPos) {
-    if (!this.terrain || this.visualStyle === 'xray') return;
+    if (!this.terrain || this.terrain.isCityPack || this.visualStyle === 'xray') return;
     if (this._hdDebounceTimer) clearTimeout(this._hdDebounceTimer);
     const targetPos = worldPos.clone();
     this._hdDebounceTimer = setTimeout(() => this._flushHdGroundTiles(targetPos), 320);
   }
 
   _flushHdGroundTiles(worldPos) {
-    if (!this.terrain || this.visualStyle === 'xray') return;
+    if (!this.terrain || this.terrain.isCityPack || this.visualStyle === 'xray') return;
 
     const { lat, lon } = this.terrain.worldToLatLon(worldPos.x, worldPos.z);
     const tryPdok = isInsideNetherlandsInterior(lat, lon);
-    const z = tryPdok && !this.isSoftwareWebGL ? 19 : 18;
-    const radius = z === 19 ? 2 : 1; // 5x5 z19 (12cm/px) on real GPUs in NL; fast 9-tile 3x3 z18 on software/global
+    const z = tryPdok && !this.isSoftwareWebGL && !this.isPhone ? 19 : 18;
+    const radius = z === 19 ? 2 : 1; // 5x5 z19 on desktop GPUs in NL; lean 9-tile 3x3 z18 on mobile/tablet/global
 
     const cx = Math.floor(lonToTileX(lon, z));
     const cy = Math.floor(latToTileY(lat, z));
@@ -645,6 +809,12 @@ export class GravelReconScene {
 
         const bounds = this.terrain.slippyTileToWorldBounds(tx, ty, z);
         if (bounds.maxX < -halfW || bounds.minX > halfW || bounds.maxZ < -halfD || bounds.minZ > halfD) {
+          continue;
+        }
+        // Keep clean vector plaza/sidewalk/street fabric inside mapped urban blocks (zero smeared 2D aerial cars!)
+        const midTileX = (bounds.minX + bounds.maxX) * 0.5;
+        const midTileZ = (bounds.minZ + bounds.maxZ) * 0.5;
+        if (this.occ?.inPolygon?.('urban', midTileX, midTileZ)) {
           continue;
         }
 
@@ -729,7 +899,9 @@ export class GravelReconScene {
         entry.mesh.visible = false;
       }
     }
-    if (this.hdTileCache.size > 95) {
+    const maxCache = this.isPhone ? 26 : 60;
+    const keepCache = this.isPhone ? 16 : 42;
+    if (this.hdTileCache.size > maxCache) {
       for (const [key, entry] of this.hdTileCache.entries()) {
         if (activeKeys.has(key)) continue;
         if (entry.mesh) {
@@ -739,7 +911,7 @@ export class GravelReconScene {
           entry.mesh.material?.dispose?.();
         }
         this.hdTileCache.delete(key);
-        if (this.hdTileCache.size <= 65) break;
+        if (this.hdTileCache.size <= keepCache) break;
       }
     }
   }
@@ -754,9 +926,14 @@ export class GravelReconScene {
     const roads = this.recon?.roads || [];
     if (!roads.length) return;
 
+    const isNl = Boolean(
+      this.route?.bounds &&
+        isInsideNetherlandsInterior(this.route.bounds.centerLat, this.route.bounds.centerLon)
+    );
+
     const pos = [];
     const uvs = []; // x: -2..+2 (-2..-1 left stoep, -1..+1 carriageway, +1..+2 right stoep), y: meters along
-    const kinds = []; // 0=main asphalt w/ dashes, 1=Dutch brick klinkers residential, 2=red Dutch cycleway, 3=service asphalt
+    const kinds = []; // 0=main asphalt, 1=Dutch brick klinkers, 2=red Dutch cycleway, 3=service asphalt, 4=asphalt w/ red Dutch bike lanes!
     const idx = []; // carriageway
     const sideIdx = []; // curbs and sidewalks
     let vBase = 0;
@@ -768,10 +945,14 @@ export class GravelReconScene {
       const isCycle = r.subcls === 'cycleway';
       const isMain = ['motorway', 'trunk', 'primary', 'secondary', 'tertiary'].includes(r.cls);
       const isResidentialStreet = r.cls === 'minor' || r.subcls === 'living_street';
-      const kindId = isCycle ? 2.0 : isMain ? 0.0 : isResidentialStreet ? 1.0 : 3.0;
+      const isBrick = Boolean(r.isBrick) || (isResidentialStreet && !r.hasBikeLane && r.surface !== 'asphalt');
+      const hasPaintedBikeLanes =
+        !isCycle &&
+        (Boolean(r.hasBikeLane) || ((this.recon?.isCityPack || isNl) && (r.cls === 'secondary' || r.cls === 'tertiary') && !isBrick));
+      const kindId = isCycle ? 2.0 : hasPaintedBikeLanes ? 4.0 : isBrick ? 1.0 : isMain ? 0.0 : 3.0;
 
       const hw = (r.widthM || 5.0) * 0.5;
-      const hasSidewalk = isResidentialStreet || r.cls === 'secondary' || r.cls === 'tertiary';
+      const hasSidewalk = isResidentialStreet || r.cls === 'primary' || r.cls === 'secondary' || r.cls === 'tertiary';
       const stoepW = this._sidewalkWidth(r);
 
       const plan = r.bridge ? densify(r.bridge.pts, 2) : densify(roundCorners(r.coords.map(this.project), isMain ? 9 : 5), 9);
@@ -819,7 +1000,7 @@ export class GravelReconScene {
         }
       }
       vBase += denseWorld.length * 6;
-      if (vBase > (this.isSoftwareWebGL ? 85000 : 240000)) break;
+      if (vBase > (this.isSoftwareWebGL ? 65000 : this.isPhone ? 95000 : 210000)) break;
     }
 
     if (!pos.length) return;
@@ -899,7 +1080,7 @@ export class GravelReconScene {
              float gutterAO = 1.0 - 0.26 * smoothstep(0.88, 1.0, cd);
 
              if (vStKind > 0.5 && vStKind < 1.5) {
-               // Authentic Dutch Red-Brown Brick Street (Straatklinkers) on residential/living streets!
+               // Authentic Dutch Red-Brown Brick Street (Straatklinkers) on residential/historic streets!
                float fadeBrick = 1.0 - smoothstep(32.0, 75.0, vStCamDist);
                vec3 klinkerBase = mix(vec3(0.42, 0.28, 0.23), vec3(0.36, 0.26, 0.23), macroVar);
                if (fadeBrick > 0.01) {
@@ -920,22 +1101,34 @@ export class GravelReconScene {
                col *= (1.0 - tireTrack * 0.10) * gutterAO;
                pStRough = 0.80 - tireTrack * 0.14;
              } else if (vStKind > 1.5 && vStKind < 2.5) {
-               // Dutch Red-Oxide Cycleway (Fietspad) with crisp white edge stripes
-               col = vec3(0.50, 0.23, 0.20) * (0.92 + grain * 0.15 - tireTrack * 0.08);
-               float edgeStripe = smoothstep(0.83, 0.86, cd) * (1.0 - smoothstep(0.90, 0.93, cd));
-               col = mix(col, vec3(0.91, 0.91, 0.89), edgeStripe * 0.78);
+               // Dedicated Dutch Red-Oxide Cycleway (Fietspad) with crisp white edge stripes & center dashes
+               col = vec3(0.52, 0.23, 0.20) * (0.92 + grain * 0.15 - tireTrack * 0.08);
+               float edgeStripe = smoothstep(0.84, 0.87, cd) * (1.0 - smoothstep(0.91, 0.94, cd));
+               float centerDash = step(0.62, fract(al / 4.5)) * (1.0 - smoothstep(0.0, 0.025, cd));
+               col = mix(col, vec3(0.91, 0.91, 0.89), max(edgeStripe * 0.78, centerDash * 0.55));
                pStRough = 0.76 - tireTrack * 0.16;
                pStBump = grain * 0.4;
              } else {
-               // Weathered Dark European Asphalt + Tire Polish + Center Line Dashes
-               col = vec3(0.21, 0.22, 0.24) * (0.90 + grain * 0.18 + macroVar * 0.08);
-               col *= (1.0 - tireTrack * 0.11) * gutterAO;
-               pStRough = 0.82 - tireTrack * 0.24; // specular sky road-sheen in wheel tracks!
-               pStBump = grain * 0.45;
-               if (vStKind < 0.5) {
+               // Weathered Dark European Asphalt + Tar Crack Lines + Tire Polish + Optional Red Dutch Bike Lanes!
+               col = vec3(0.22, 0.23, 0.25) * (0.90 + grain * 0.18 + macroVar * 0.09);
+               float tarWiggle = uX + (sNoise(vec2(al * 0.65, 3.1)) - 0.5) * 0.22;
+               float tarCrack = (1.0 - smoothstep(0.0, 0.014, abs(tarWiggle - 0.24))) * step(0.52, sNoise(vec2(al * 0.18, 7.7)));
+               col = mix(col, vec3(0.11, 0.115, 0.12), tarCrack * 0.65);
+
+               if (vStKind > 3.5) {
+                 // Dutch Fietsstroken: red-oxide painted bike lanes on outer sides (cd = 0.58..0.96) with white dashed divider!
+                 float bikeZone = smoothstep(0.57, 0.60, cd) * (1.0 - smoothstep(0.95, 0.98, cd));
+                 vec3 redLane = vec3(0.51, 0.22, 0.19) * (0.90 + grain * 0.16 + macroVar * 0.08);
+                 col = mix(col, redLane, bikeZone * 0.88);
+                 float laneDash = step(0.45, fract(al / 3.2)) * smoothstep(0.55, 0.57, cd) * (1.0 - smoothstep(0.59, 0.61, cd));
+                 col = mix(col, vec3(0.90, 0.91, 0.89), laneDash * 0.85);
+               } else if (vStKind < 0.5) {
                  float dash = step(0.48, fract(al / 8.0)) * (1.0 - smoothstep(0.0, 0.028, cd));
                  col = mix(col, vec3(0.89, 0.90, 0.88), dash * 0.80);
                }
+               col *= (1.0 - tireTrack * 0.11) * gutterAO;
+               pStRough = 0.81 - tireTrack * 0.24 - tarCrack * 0.25;
+               pStBump = grain * 0.45;
              }
            } else if (cd <= 1.055) {
              // RAISED CONCRETE CURB STONE (Stoeprand, +11cm bevel with 1.0m block joints!)
@@ -991,8 +1184,10 @@ export class GravelReconScene {
     // Roads mark their pixels first and sidewalks skip those, so no curb runs across a junction
     const sideMat = stMat.clone();
     sideMat.onBeforeCompile = stMat.onBeforeCompile;
-    Object.assign(stMat, { stencilWrite: true, stencilRef: 1, stencilZPass: THREE.ReplaceStencilOp });
-    Object.assign(sideMat, { stencilWrite: true, stencilRef: 1, stencilFunc: THREE.NotEqualStencilFunc });
+    if (this.hasStencil) {
+      Object.assign(stMat, { stencilWrite: true, stencilRef: 1, stencilZPass: THREE.ReplaceStencilOp });
+      Object.assign(sideMat, { stencilWrite: true, stencilRef: 1, stencilFunc: THREE.NotEqualStencilFunc });
+    }
     stMat.transparent = false;
 
     const stMesh = new THREE.Mesh(g, [stMat, sideMat]);
@@ -1401,12 +1596,16 @@ export class GravelReconScene {
     const occ = new Occupancy();
     const { recon } = this;
     const ring = (r) => r.map(this.project);
-    for (const b of recon.buildings || []) occ.addPolygon('building', ring(b.outer), (b.holes || []).map(ring));
+    const maxOccBldgs = this.isSoftwareWebGL ? 3200 : this.isPhone ? 3600 : 8500;
+    for (const b of (recon.buildings || []).slice(0, maxOccBldgs)) {
+      occ.addPolygon('building', ring(b.outer), (b.holes || []).map(ring));
+    }
     const line = (coords, kind, half) => {
       const p = coords.map(this.project);
       for (let i = 1; i < p.length; i++) occ.addSegment(kind, p[i - 1][0], p[i - 1][1], p[i][0], p[i][1], half);
     };
-    for (const r of recon.roads || []) {
+    const maxOccRoads = this.isSoftwareWebGL ? 2200 : this.isPhone ? 2800 : 6500;
+    for (const r of (recon.roads || []).slice(0, maxOccRoads)) {
       line(r.coords, 'road', (r.widthM || 4) / 2);
       if (r.isPaved && this._sidewalkWidth(r) > 1) line(r.coords, 'paved', r.widthM / 2 + this._sidewalkWidth(r) - 0.4);
     }
@@ -1484,7 +1683,13 @@ export class GravelReconScene {
       const arm = new THREE.TubeGeometry(curve, 8, 0.032, 6);
       const head = new THREE.SphereGeometry(0.17, 12, 8).scale(0.8, 0.42, 1.7).translate(0, 5.52, 1);
       const metal = new THREE.MeshStandardMaterial({ color: 0x3f474c, roughness: 0.45, metalness: 0.6 });
-      const light = new THREE.MeshStandardMaterial({ color: 0xc9ced0, roughness: 0.3 });
+      const light = new THREE.MeshStandardMaterial({
+        color: 0xdce2e6,
+        emissive: 0xffb85c,
+        emissiveIntensity: this.uNight.value * 2.2,
+        roughness: 0.25,
+      });
+      this.lampBulbMat = light;
       const o = new THREE.Object3D();
       for (const [geo, mat] of [[pole, metal], [arm, metal], [head, light]]) {
         const m = new THREE.InstancedMesh(geo, mat, lamps.length);
@@ -1494,7 +1699,7 @@ export class GravelReconScene {
           o.updateMatrix();
           m.setMatrixAt(i, o.matrix);
         });
-        m.castShadow = true;
+        m.castShadow = geo !== head;
         this.worldGroup.add(m);
       }
     }
@@ -1540,11 +1745,92 @@ export class GravelReconScene {
       this.windmills.push(mill);
       this.worldGroup.add(mill);
     }
+
+    // Build Utrecht's 112.3m 3D Gothic Domtoren when riding in Utrecht!
+    const domSpec =
+      this.recon.domtoren ||
+      (this.recon.landmarks || []).find((l) => /domtoren/i.test(l.name) && Math.abs(l.lat - 52.0906) < 0.01);
+    if (domSpec) {
+      const [dx, dz] = this.project([domSpec.lat, domSpec.lon]);
+      if (Math.abs(dx) < this.terrain.widthM * 0.48 && Math.abs(dz) < this.terrain.depthM * 0.48) {
+        this.domtorenMesh = buildDomtoren(dx, this.groundY(dx, dz), dz);
+        this.worldGroup.add(this.domtorenMesh);
+      }
+    }
+
     this.labels?.set(this.recon.landmarks || [], (lm) => {
       const [x, z] = this.project([lm.lat, lm.lon]);
       const above = lm.heightM || { church: 24, windmill: 19, castle: 16, tower: 28, station: 9 }[lm.kind] || 8;
       return { x, y: this.groundY(x, z) + above + 3, z };
     });
+  }
+
+  /**
+   * Continuous Time-of-Day atmosphere (5.5 = Dawn .. 14.5 = Daylight .. 18.8 = Golden Sunset .. 21.2 = Blue-Hour Dusk):
+   * Smoothly drives physical sky scattering, sun shadows, shopfront windows, canal-house windows, and streetlamps!
+   */
+  setTimeOfDay(hours, forceIbl = false) {
+    this.timeOfDayHours = Math.max(5.5, Math.min(21.5, Number(hours) || 14.5));
+    const h = this.timeOfDayHours;
+
+    // Solar elevation & azimuth across the Dutch sky
+    const dayPhase = (h - 6.0) / 14.5; // 0 at 06:00, ~0.52 at 13:30, 1.0 at 20:30
+    const elevAngle = Math.sin(Math.max(0.03, Math.min(0.98, dayPhase)) * Math.PI);
+    const azim = -0.85 + dayPhase * 2.15;
+    const sunY = Math.max(12, elevAngle * 165);
+    const horizR = 175 - elevAngle * 35;
+    this.sunOffset.set(Math.cos(azim) * horizR, sunY, Math.sin(azim) * horizR);
+
+    // Night / dusk factor (0 in full day, 0.35 at golden sunset, 1.0 at blue-hour dusk)
+    const dusk = h > 17.8 ? Math.min(1, (h - 17.8) / 2.8) : h < 7.2 ? Math.min(0.75, (7.2 - h) / 1.8) : 0;
+    const golden = Math.exp(-(((h - 18.6) / 1.15) ** 2)) + Math.exp(-(((h - 6.8) / 0.95) ** 2)) * 0.75;
+    this.uNight.value = dusk;
+
+    if (this.visualStyle !== 'xray') {
+      const cZenDay = new THREE.Color(0x3772ba);
+      const cZenGold = new THREE.Color(0x2d5382);
+      const cZenDusk = new THREE.Color(0x132238);
+
+      const cHorDay = new THREE.Color(0xcfe0ef);
+      const cHorGold = new THREE.Color(0xf0b27a);
+      const cHorDusk = new THREE.Color(0x324660);
+
+      const cSunDay = new THREE.Color(0xfff3dc);
+      const cSunGold = new THREE.Color(0xffa95c);
+      const cSunDusk = new THREE.Color(0x6e8cb2);
+
+      const zen = cZenDay.clone().lerp(cZenGold, Math.min(1, golden)).lerp(cZenDusk, dusk * 0.88);
+      const hor = cHorDay.clone().lerp(cHorGold, Math.min(1, golden)).lerp(cHorDusk, dusk * 0.85);
+      const sunC = cSunDay.clone().lerp(cSunGold, Math.min(1, golden)).lerp(cSunDusk, dusk * 0.82);
+
+      this.skyUniforms.uZenith.value.copy(zen);
+      this.skyUniforms.uHorizon.value.copy(hor);
+      this.skyUniforms.uSunColor.value.copy(sunC);
+      this.skyUniforms.uSunDir.value.copy(this.sunOffset).normalize();
+
+      this.scene.fog.color.copy(hor).lerp(zen, 0.14);
+      this.scene.background.copy(hor);
+
+      this.sunLight.color.copy(sunC);
+      this.sunLight.intensity = (2.95 + golden * 0.35) * (1 - dusk * 0.76);
+      this.hemiLight.intensity = 0.48 - dusk * 0.16;
+      this.hemiLight.color.copy(hor).lerp(new THREE.Color(0xffffff), 0.55);
+    }
+
+    if (this.lampBulbMat) {
+      this.lampBulbMat.emissiveIntensity = dusk * 2.6;
+    }
+
+    const now = performance.now();
+    if (forceIbl || now - this.lastIblRebuildMs > 260) {
+      this.lastIblRebuildMs = now;
+      this._rebuildSkyEnvironmentIBL();
+    }
+    if (this.rider && this.terrain) {
+      const fwd = new THREE.Vector3(Math.sin(this.rider.yaw), 0, Math.cos(this.rider.yaw));
+      this._placeSun({ pos: new THREE.Vector3(this.rider.x, this.rider.y, this.rider.z), fwd });
+    }
+    this.wakeRender(1.6);
   }
 
   applyVisualStyle(styleKey) {
@@ -1562,76 +1848,231 @@ export class GravelReconScene {
       this.sunOffset.set(-130, 185, -100);
       this.sunLight.color.setHex(0xffffff);
       this.sunLight.intensity = 1.55;
-    } else if (styleKey === 'golden') {
-      this.terrainMesh.material = this.daylightTerrainMat;
-      this.hdTilesGroup.visible = true;
-      if (this.streetMesh) this.streetMesh.visible = true;
-      if (this.roadUniforms) this.roadUniforms.uXray.value = 0.0;
-      this.skyUniforms.uZenith.value.setHex(0x325b8c);
-      this.skyUniforms.uHorizon.value.setHex(0xedb782);
-      this.skyUniforms.uSunColor.value.setHex(0xffb469);
-      this.scene.fog.color.setHex(0xe3bf98);
-      this.sunOffset.set(-185, 68, -110);
-      this.sunLight.color.setHex(0xffcca0);
-      this.sunLight.intensity = 3.0;
+      this.skyUniforms.uSunDir.value.copy(this.sunOffset).normalize();
+      this._rebuildSkyEnvironmentIBL();
     } else {
       this.terrainMesh.material = this.daylightTerrainMat;
-      this.hdTilesGroup.visible = true;
+      this.hdTilesGroup.visible = !this.terrain?.isCityPack;
       if (this.streetMesh) this.streetMesh.visible = true;
       if (this.roadUniforms) this.roadUniforms.uXray.value = 0.0;
-      this.skyUniforms.uZenith.value.setHex(0x3772ba);
-      this.skyUniforms.uHorizon.value.setHex(0xcfe0ef);
-      this.skyUniforms.uSunColor.value.setHex(0xfff4de);
-      this.scene.fog.color.setHex(0xcbdbe9);
-      this.sunOffset.set(-135, 145, -105);
-      this.sunLight.color.setHex(0xfff1da);
-      this.sunLight.intensity = 2.9;
+      if (styleKey === 'golden') {
+        this.setTimeOfDay(18.6, true);
+      } else if (styleKey === 'dusk') {
+        this.setTimeOfDay(20.6, true);
+      } else {
+        this.setTimeOfDay(14.5, true);
+      }
     }
-    this.skyUniforms.uSunDir.value.copy(this.sunOffset).normalize();
-    this._rebuildSkyEnvironmentIBL();
     this.wakeRender(1.6);
+  }
+
+  /**
+   * Ensures any spawn point (drop-in pin or noisy GPS start coordinate inside an urban canyon)
+   * sits cleanly on the street carriageway and faces down the open street vista instead of a nearby facade!
+   */
+  _snapRiderToOpenStreetCanyon() {
+    if (!this.terrain || !this.occ || !this.streetIndex) return;
+
+    const clearDist = (ox, oz, dirX, dirZ) => {
+      for (const d of [1.8, 3.5, 6.0, 9.5, 14.0, 20.0, 28.0]) {
+        const tx = ox + dirX * d;
+        const tz = oz + dirZ * d;
+        if (this.occ.inPolygon('building', tx, tz, 1.85)) return d;
+        if (
+          this.occ.inPolygon('water', tx, tz, 0.35) &&
+          this.bridges?.heightAt?.(tx, tz, dirX, dirZ) == null
+        ) {
+          return d;
+        }
+      }
+      return 35.0;
+    };
+
+    let rx = this.rider.x;
+    let rz = this.rider.z;
+    let fx = Math.sin(this.rider.yaw);
+    let fz = Math.cos(this.rider.yaw);
+
+    const inBldgOrWater =
+      this.occ.inPolygon('building', rx, rz, 2.4) ||
+      (this.occ.inPolygon('water', rx, rz, 0.8) && this.bridges?.heightAt?.(rx, rz, fx, fz) == null);
+    const curClear = clearDist(rx, rz, fx, fz);
+
+    if (!inBldgOrWater && curClear >= 22.0) return;
+
+    const st = this.streetIndex.lookup(rx, rz);
+    if (st && st.distM < 22 && !this.occ.inPolygon('building', st.projX, st.projZ, 1.2)) {
+      rx = st.projX;
+      rz = st.projZ;
+    }
+
+    let bestYaw = this.rider.yaw;
+    let bestScore = clearDist(rx, rz, fx, fz);
+
+    if (bestScore < 24.0) {
+      const candidates = [];
+      if (st?.tx != null) {
+        candidates.push([st.tx, st.tz], [-st.tx, -st.tz]);
+      }
+      // Also sweep 12 compass directions around the street intersection for wide squares like Domplein!
+      for (let k = 0; k < 12; k++) {
+        const ang = (k / 12) * Math.PI * 2;
+        candidates.push([Math.sin(ang), Math.cos(ang)]);
+      }
+
+      for (const [cx, cz] of candidates) {
+        const clr = clearDist(rx, rz, cx, cz);
+        const align = cx * fx + cz * fz; // -1..+1 alignment with requested heading
+        const score = clr + align * 4.5;
+        if (clr >= 10.0 && score > bestScore) {
+          bestScore = score;
+          bestYaw = Math.atan2(cx, cz);
+        }
+      }
+    }
+
+    const nfx = Math.sin(bestYaw);
+    const nfz = Math.cos(bestYaw);
+    const deck = this.bridges?.heightAt?.(rx, rz, nfx, nfz);
+    this.rider.x = rx;
+    this.rider.z = rz;
+    this.rider.y = Math.max(this.groundY(rx, rz), deck ?? -Infinity) + 0.085;
+    this.rider.yaw = bestYaw;
+    this._refreshRiderContext(0, 0.016);
+  }
+
+  /**
+   * Places the rider at any geographic coordinate & compass heading (e.g. clicking a neighborhood or GPX pin!)
+   * and optionally plays a cinematic 1.15s swoop from the aerial overlook down into the handlebars.
+   */
+  spawnAtLatLon(lat, lon, headingDeg = 155, swoop = true) {
+    if (!this.terrain) return;
+    const [wx, wz] = this.project([lat, lon]);
+    const headRad = (headingDeg * Math.PI) / 180;
+    const fx = Math.sin(headRad);
+    const fz = -Math.cos(headRad);
+    const yaw = Math.atan2(fx, fz);
+    const deck = this.bridges?.heightAt?.(wx, wz, fx, fz);
+    const wy = Math.max(this.groundY(wx, wz), deck ?? -Infinity) + 0.085;
+
+    const fromCamPos = this.camera.position.clone();
+    const fromQuat = this.camera.quaternion.clone();
+
+    this.rider.x = wx;
+    this.rider.y = wy;
+    this.rider.z = wz;
+    this.rider.yaw = yaw;
+    this.rider.speedMps = 0;
+    this.rider.steerInput = 0;
+    this.rider.lean = 0;
+    this.rider.slopePitch = 0;
+
+    this._snapRiderToOpenStreetCanyon();
+    this._refreshRiderContext(0, 0.016);
+
+    if (swoop) {
+      this.setCameraMode('pov', false);
+      this.swoopAnim = {
+        startPos: fromCamPos,
+        startQuat: fromQuat,
+        elapsed: 0,
+        duration: 1.15,
+      };
+      this.wakeRender(2.4);
+    } else {
+      this.snapCamera = true;
+      if (this.cameraMode === 'pov') {
+        this._applyPovCamera();
+      }
+      this.wakeRender(1.6);
+    }
+  }
+
+  setTouchControls({ pedal = 0, brake = false, steer = 0 }) {
+    this.touchInput.pedal = pedal;
+    this.touchInput.brake = brake;
+    this.touchInput.steer = steer;
+    if (pedal || brake || steer) this.wakeRender(1.0);
   }
 
   setCameraMode(mode, instant = false) {
     this.cameraMode = mode;
     this.chaseOrbitYaw = 0;
     this.chaseOrbitPitch = 0.21;
-    this.wakeRender(1.8);
+    this.swoopAnim = null;
+    this.wakeRender(2.2);
 
-    if (mode === 'overview') {
+    const targetFov = mode === 'pov' ? 60 : mode === 'overlook' || mode === 'overview' ? 46 : 50;
+    if (this.camera.fov !== targetFov) {
+      this.camera.fov = targetFov;
+      this.camera.updateProjectionMatrix();
+    }
+
+    if (this.cockpit) {
+      this.cockpit.mesh.visible = mode === 'pov';
+    }
+
+    if (mode === 'overview' || mode === 'overlook') {
       this.controls.enabled = true;
       if (this.cyclist) this.cyclist.mesh.visible = true;
-      const pose = this._getRiderPose(this.progressU);
-      const span = Math.max(300, Math.min(2000, Math.max(this.terrain.widthM, this.terrain.depthM) * 0.34));
-      this.controls.target.copy(pose.pos);
-      this.camera.position.set(pose.pos.x + span * 0.34, pose.pos.y + span * 0.44, pose.pos.z + span * 0.52);
+      const focusX = mode === 'overlook' && this.domtorenMesh ? this.domtorenMesh.position.x : this.rider.x;
+      const focusZ = mode === 'overlook' && this.domtorenMesh ? this.domtorenMesh.position.z : this.rider.z;
+      const focusY = this.groundY(focusX, focusZ);
+      const span = mode === 'overlook'
+        ? 620
+        : Math.max(280, Math.min(1800, Math.max(this.terrain.widthM, this.terrain.depthM) * 0.32));
+      this.controls.target.set(focusX, focusY + 12, focusZ);
+      this.camera.position.set(focusX - span * 0.38, focusY + span * 0.54, focusZ + span * 0.58);
       this.controls.update();
     } else if (mode === 'pov') {
       this.controls.enabled = false;
       if (this.cyclist) this.cyclist.mesh.visible = false;
+      if (instant) {
+        this._applyPovCamera();
+      }
     } else {
       this.controls.enabled = false;
       if (this.cyclist) this.cyclist.mesh.visible = true;
       if (instant) {
-        const pose = this._getRiderPose(this.progressU);
+        const fx = Math.sin(this.rider.yaw);
+        const fz = Math.cos(this.rider.yaw);
         this.camera.position.set(
-          pose.pos.x - pose.fwd.x * this.chaseDist,
-          pose.pos.y + 2.15,
-          pose.pos.z - pose.fwd.z * this.chaseDist
+          this.rider.x - fx * this.chaseDist,
+          this.rider.y + 2.15,
+          this.rider.z - fz * this.chaseDist
         );
-        this.camera.lookAt(pose.pos.x + pose.fwd.x * 8, pose.pos.y + 1.25, pose.pos.z + pose.fwd.z * 8);
+        this.camera.lookAt(this.rider.x + fx * 8, this.rider.y + 1.25, this.rider.z + fz * 8);
       }
     }
+  }
+
+  _applyPovCamera() {
+    const fx = Math.sin(this.rider.yaw);
+    const fz = Math.cos(this.rider.yaw);
+    const eyeX = this.rider.x + fx * 0.18;
+    const eyeY = this.rider.y + 1.56;
+    const eyeZ = this.rider.z + fz * 0.18;
+    this.camera.position.set(eyeX, eyeY, eyeZ);
+
+    const lookYaw = this.rider.yaw + this.chaseOrbitYaw;
+    const pitch = this.rider.slopePitch * 0.65 - (this.chaseOrbitPitch - 0.21) * 0.75 - 0.045;
+    const look = new THREE.Vector3(
+      eyeX + Math.sin(lookYaw) * Math.cos(pitch) * 28,
+      eyeY + Math.sin(pitch) * 28,
+      eyeZ + Math.cos(lookYaw) * Math.cos(pitch) * 28
+    );
+    this.camera.up.set(Math.sin(this.rider.lean * 0.35), Math.cos(this.rider.lean * 0.35), 0);
+    this.camera.lookAt(look);
+    this.camera.up.set(0, 1, 0);
   }
 
   jumpToHotspot(hs) {
     if (!this.route) return;
     this.setProgressIndex(hs.pointIdx);
     this.wakeRender(2.0);
-    if (this.cameraMode === 'overview') {
-      const pose = this._getRiderPose(this.progressU);
-      this.controls.target.copy(pose.pos);
-      this.camera.position.set(pose.pos.x + 110, pose.pos.y + 85, pose.pos.z + 130);
+    if (this.cameraMode === 'overview' || this.cameraMode === 'overlook') {
+      this.controls.target.set(this.rider.x, this.rider.y, this.rider.z);
+      this.camera.position.set(this.rider.x + 110, this.rider.y + 85, this.rider.z + 130);
       this.controls.update();
     }
   }
@@ -1644,8 +2085,8 @@ export class GravelReconScene {
     const movedMeters = (this.progressU - prevU) * this.route.totalDistM;
     this._syncCyclistToCurve(movedMeters, 0.016);
     if (Math.abs(movedMeters) > 25) {
-      this.snapCamera = true; // jump along instead of flying over
-      if (this.cameraMode === 'overview' && this.cyclist) {
+      this.snapCamera = true;
+      if ((this.cameraMode === 'overview' || this.cameraMode === 'overlook') && this.cyclist) {
         const shift = this.cyclist.mesh.position.clone().sub(this.controls.target);
         this.controls.target.add(shift);
         this.camera.position.add(shift);
@@ -1678,24 +2119,78 @@ export class GravelReconScene {
     return { pos, fwd, right, slopePitch, curvature: crossY };
   }
 
+  /** Syncs rider state onto the GPX curve (used by Auto-Cruise GPX, Hotspot jumps, and Elevation Scrubbing). */
   _syncCyclistToCurve(movedMeters = 0, dt = 0.016) {
     if (!this.cyclist || !this.routeCurve) return;
     const pose = this._getRiderPose(this.progressU);
-    this.cyclist.mesh.position.copy(pose.pos);
-
     const yaw = Math.atan2(pose.fwd.x, pose.fwd.z);
-    this.cyclist.mesh.rotation.set(0, yaw, 0);
-    this.cyclist.mesh.rotateX(-pose.slopePitch * 0.75);
+
+    this.rider.x = pose.pos.x;
+    this.rider.y = pose.pos.y;
+    this.rider.z = pose.pos.z;
+    this.rider.yaw = yaw;
+    this.rider.slopePitch = pose.slopePitch;
+    this.rider.speedMps = dt > 0 ? movedMeters / dt : 0;
 
     const speedFactor = Math.min(1.5, Math.abs(movedMeters) / Math.max(0.001, dt * 8));
-    const lean = Math.max(-0.34, Math.min(0.34, -pose.curvature * 1.8 * speedFactor));
-    this.cyclist.advance(movedMeters, lean, dt);
+    this.rider.lean = Math.max(-0.34, Math.min(0.34, -pose.curvature * 1.8 * speedFactor));
+    this.rider.steerInput = -pose.curvature * 1.2;
 
-    this._placeSun(pose);
-    this.vegetation.updateLod(pose.pos.x, pose.pos.z);
-    this.vegetation.updateGrass(pose.pos.x + pose.fwd.x * 12, pose.pos.z + pose.fwd.z * 12);
-    this._requestMeasuredBuildings(pose.pos);
-    this._updateHdGroundTiles(pose.pos);
+    this._refreshRiderContext(movedMeters, dt);
+  }
+
+  /** Updates 3D cyclist mesh, street lookup, GPX turn-by-turn cue, stem computer, sun shadows & 3DBAG streaming. */
+  _refreshRiderContext(movedMeters = 0, dt = 0.016) {
+    if (!this.terrain) return;
+    const fx = Math.sin(this.rider.yaw);
+    const fz = Math.cos(this.rider.yaw);
+    const pos = new THREE.Vector3(this.rider.x, this.rider.y, this.rider.z);
+    const fwd = new THREE.Vector3(fx, 0, fz);
+
+    if (this.cyclist) {
+      this.cyclist.mesh.position.copy(pos);
+      this.cyclist.mesh.rotation.set(0, this.rider.yaw, 0);
+      this.cyclist.mesh.rotateX(-this.rider.slopePitch * 0.75);
+      this.cyclist.advance(movedMeters, this.rider.lean, dt);
+    }
+
+    if (this.streetIndex) {
+      const st = this.streetIndex.lookup(this.rider.x, this.rider.z);
+      if (st.name) this.rider.streetName = st.name;
+      this.rider.isBrick = st.isBrick;
+      this.rider.isCycleway = st.isCycleway;
+    }
+
+    if (this.routeWorld?.length) {
+      const gpx = computeGpxGuidance(
+        this.rider.x,
+        this.rider.z,
+        this.rider.yaw,
+        this.routeWorld,
+        this.route?.stepM || 10
+      );
+      this.rider.navCue = gpx.cue;
+      this.rider.onRoute = gpx.onRoute;
+      this.rider.nearestRouteIdx = gpx.nearestIdx;
+    }
+
+    this.cockpit?.update({
+      dt,
+      speedMps: this.rider.speedMps,
+      steerInput: this.rider.steerInput,
+      braking: this.keys.has('KeyS') || this.keys.has('ArrowDown') || this.touchInput.brake,
+      cobbleFactor: this.rider.isBrick ? 1.0 : 0.15,
+      streetName: this.rider.streetName,
+      navCue: this.rider.navCue,
+    });
+
+    this._placeSun({ pos, fwd });
+    this.vegetation.updateLod(pos.x, pos.z);
+    this.vegetation.updateGrass(pos.x + fx * 12, pos.z + fz * 12);
+    this._requestMeasuredBuildings(pos);
+    this._requestLocalOsmDetail(pos);
+    this._updateHdGroundTiles(pos);
+    this.callbacks.onRiderUpdate?.(this.rider, this.traffic);
   }
 
   /** Moves the shadow area in whole shadow-map pixels, which stops shadow edges from shimmering. */
@@ -1718,12 +2213,102 @@ export class GravelReconScene {
     if (this._bagPos && this._bagPos.gen === this.worldGeneration && this._bagPos.distanceTo(pos) < 45) return;
     this._bagPos = pos.clone();
     this._bagPos.gen = this.worldGeneration;
-    const ahead = [180, 360, 540].map((d) => this.routeCurve.getPoint(Math.min(0.9995, this.progressU + d / this.route.totalDistM)));
+    const fx = Math.sin(this.rider.yaw);
+    const fz = Math.cos(this.rider.yaw);
+    const ahead = [140, 280].map((d) => new THREE.Vector3(pos.x + fx * d, pos.y, pos.z + fz * d));
     this.bag.request([pos, ...ahead]);
   }
 
+  /**
+   * Streams local OSM 0.6 street detail (shopfronts, crosswalks, parked bikes, street names)
+   * on the fly whenever the rider pedals, free-roams, or scrubs into an un-detailed sector of a long GPX!
+   */
+  _requestLocalOsmDetail(pos) {
+    if (!this.terrain || !this.recon?.fetchedOsmTileKeys || this.recon.isCityPack || this._osmStreamInFlight) return;
+    if (
+      this._lastOsmStreamPos &&
+      this._lastOsmStreamPos.gen === this.worldGeneration &&
+      this._lastOsmStreamPos.distanceTo(pos) < 135
+    ) {
+      return;
+    }
+    this._lastOsmStreamPos = pos.clone();
+    this._lastOsmStreamPos.gen = this.worldGeneration;
+
+    const { lat, lon } = this.terrain.worldToLatLon(pos.x, pos.z);
+    const gen = this.worldGeneration;
+    this._osmStreamInFlight = true;
+
+    streamOsmDetailAroundLatLon(lat, lon, this.recon.fetchedOsmTileKeys)
+      .then((detail) => {
+        if (gen !== this.worldGeneration || !detail || !this.streamedDetailGroup) return;
+
+        if (detail.osmRoads?.length && this.streetIndex) {
+          this.streetIndex.addRoads(detail.osmRoads, this.project);
+        }
+
+        const newShops = (detail.shops || []).filter((s) => {
+          const k = `${s.name}:${s.lat.toFixed(4)}:${s.lon.toFixed(4)}`;
+          if (this._placedShopKeys.has(k)) return false;
+          this._placedShopKeys.add(k);
+          return true;
+        });
+
+        if (newShops.length && this.buildings?.wallGrid?.size) {
+          this._streamedShopBatches = (this._streamedShopBatches || 0) + 1;
+          if (this._streamedShopBatches <= (this.isPhone ? 2 : 5)) {
+            this.streamedDetailGroup.add(
+              buildShopfronts({
+                shops: newShops.slice(0, 120),
+                wallGrid: this.buildings.wallGrid,
+                occ: this.occ,
+                project: this.project,
+                groundY: this.groundY,
+                uNight: this.uNight,
+              })
+            );
+          }
+        }
+
+        if (detail.crossings?.length) {
+          this.streamedDetailGroup.add(
+            buildStreetMarkings({
+              recon: { roads: detail.osmRoads || this.recon.roads, crossings: detail.crossings },
+              project: this.project,
+              groundY: this.groundY,
+              bridges: this.bridges,
+              occ: this.occ,
+              isSoftware: this.isSoftwareWebGL || this.isPhone,
+            })
+          );
+        }
+
+        if (detail.bikeParkings?.length) {
+          this.streamedDetailGroup.add(
+            buildParkedDutchBikes({
+              bikeParkings: detail.bikeParkings,
+              canalBikeSpots: [],
+              project: this.project,
+              groundY: this.groundY,
+              occ: this.occ,
+              maxBikes: 35,
+            })
+          );
+        }
+
+        this.wakeRender(1.0);
+      })
+      .catch(() => {
+        /* ignore transient network errors */
+      })
+      .finally(() => {
+        this._osmStreamInFlight = false;
+      });
+  }
+
   wakeRender(seconds = 1.6) {
-    this.activeRenderUntil = Math.max(this.activeRenderUntil || 0, performance.now() + seconds * 1000);
+    const dur = this.isSoftwareWebGL ? Math.min(seconds, 0.35) : seconds;
+    this.activeRenderUntil = Math.max(this.activeRenderUntil || 0, performance.now() + dur * 1000);
   }
 
   /** Lowers the resolution step by step when a device can't keep up, so riding stays smooth. */
@@ -1736,44 +2321,62 @@ export class GravelReconScene {
     this.frameAvg = 16;
     const pr = this.renderer.getPixelRatio();
     if (pr > 1) this._setPixelRatio(Math.max(1, pr - 0.35));
-    else if (this.gtaoPass?.enabled) this.gtaoPass.enabled = false;
     else if (pr > 0.75) this._setPixelRatio(0.75);
   }
 
   _setPixelRatio(pr) {
     this.renderer.setPixelRatio(pr);
-    this.composer?.setPixelRatio(pr);
+  }
+
+  /** Projects a geographic [lat, lon] point to screen pixels { x, y, visible } for Overlook Map start pins. */
+  projectLatLonToScreen(lat, lon, liftM = 14) {
+    if (!this.terrain || !this.project) return { x: -999, y: -999, visible: false };
+    const [wx, wz] = this.project([lat, lon]);
+    const wy = this.groundY(wx, wz) + liftM;
+    const v = new THREE.Vector3(wx, wy, wz).project(this.camera);
+    if (v.z > 1 || v.z < -1) return { x: -999, y: -999, visible: false };
+    return {
+      x: (v.x * 0.5 + 0.5) * window.innerWidth,
+      y: (-v.y * 0.5 + 0.5) * window.innerHeight,
+      visible: Math.abs(v.x) < 0.96 && Math.abs(v.y) < 0.92,
+    };
   }
 
   _renderFrame() {
+    if (this.contextLost) return;
     if (this.route) {
-      const focus = this.cyclist?.mesh.position || this.camera.position;
-      this.labels.update(this.camera, window.innerWidth, window.innerHeight, focus, this.cameraMode === 'overview');
+      const focus = new THREE.Vector3(this.rider.x, this.rider.y, this.rider.z);
+      const isOverlook = this.cameraMode === 'overview' || this.cameraMode === 'overlook';
+      this.labels.update(this.camera, window.innerWidth, window.innerHeight, focus, isOverlook);
+      if (isOverlook) {
+        this.callbacks.onUpdateOverlookPins?.();
+      }
     }
-    if (this.composer) {
-      this.composer.render();
-    } else {
-      this.renderer.render(this.scene, this.camera);
-    }
+    this.renderer.render(this.scene, this.camera);
   }
 
   _animate() {
     requestAnimationFrame(this._animate);
+    if (this.contextLost) return;
     const now = performance.now();
+    const pedalKey = this.keys.has('KeyW') || this.keys.has('ArrowUp') || this.touchInput.pedal > 0;
+    const brakeKey = this.keys.has('KeyS') || this.keys.has('ArrowDown') || this.touchInput.brake;
+    const leftKey = this.keys.has('KeyA') || this.keys.has('ArrowLeft');
+    const rightKey = this.keys.has('KeyD') || this.keys.has('ArrowRight');
     const hasInput =
       this.isPointerDragging ||
-      this.keys.has('KeyW') ||
-      this.keys.has('ArrowUp') ||
-      this.keys.has('KeyS') ||
-      this.keys.has('ArrowDown') ||
-      this.keys.has('KeyA') ||
-      this.keys.has('ArrowLeft') ||
-      this.keys.has('KeyD') ||
-      this.keys.has('ArrowRight');
+      pedalKey ||
+      brakeKey ||
+      leftKey ||
+      rightKey ||
+      Math.abs(this.touchInput.steer) > 0.02 ||
+      Math.abs(this.rider.speedMps) > 0.05 ||
+      Boolean(this.swoopAnim);
 
     if (hasInput) {
-      this.wakeRender(1.0);
-    } else if (now > this.activeRenderUntil) {
+      this.wakeRender(1.2);
+    } else if (this.isSoftwareWebGL && now > this.activeRenderUntil) {
+      // On CPU software WebGL (headless QA), sleep when idle so page captures stay instantaneous
       this.lastTickMs = now;
       return;
     }
@@ -1790,61 +2393,140 @@ export class GravelReconScene {
       return;
     }
 
-    let manualMeters = 0;
-    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) {
-      manualMeters = 13.5 * dt;
-    } else if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) {
-      manualMeters = -11.0 * dt;
+    // Advance living city traffic signals, cars, fellow cyclists & sidewalk pedestrians
+    this.traffic?.update(dt, this.rider);
+
+    // Gentle scenic orbit when on the Overlook start map and user is not dragging OrbitControls
+    if (this.cameraMode === 'overlook' && !this.isPointerDragging) {
+      const t = this.controls.target;
+      const dx = this.camera.position.x - t.x;
+      const dz = this.camera.position.z - t.z;
+      const ang = dt * 0.045;
+      const cos = Math.cos(ang);
+      const sin = Math.sin(ang);
+      this.camera.position.x = t.x + dx * cos - dz * sin;
+      this.camera.position.z = t.z + dx * sin + dz * cos;
     }
 
-    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) {
-      this.lateralOffsetM = Math.max(-1.35, this.lateralOffsetM - 2.4 * dt);
-    }
-    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) {
-      this.lateralOffsetM = Math.min(1.35, this.lateralOffsetM + 2.4 * dt);
-    }
-
-    if (manualMeters !== 0) {
-      this.progressU = Math.max(0, Math.min(0.9995, this.progressU + manualMeters / this.route.totalDistM));
-      this._syncCyclistToCurve(manualMeters, dt);
-      this.callbacks.onScrubPoint?.(Math.round(this.getProgressIndex()));
+    // Free-Roam Bike Physics (steerable anywhere across Utrecht's streets, bridges & squares!)
+    const steerCmd = (leftKey ? 1 : 0) - (rightKey ? 1 : 0) + this.touchInput.steer;
+    const isManualControl = pedalKey || brakeKey || Math.abs(steerCmd) > 0.01;
+    if (isManualControl && this.callbacks.onManualTakeover) {
+      this.callbacks.onManualTakeover();
     }
 
-    const pose = this._getRiderPose(this.progressU);
+    if (isManualControl || Math.abs(this.rider.speedMps) > 0.02) {
+      const sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+      const maxSpd = sprint ? 9.8 : 7.6; // ~27.4 km/h city/gravel cruise, 35 km/h sprint
 
-    if (this.cameraMode === 'overview') {
+      if (pedalKey) {
+        const accel = this.rider.speedMps < 3.5 ? 5.2 : 3.4;
+        this.rider.speedMps = Math.min(maxSpd, this.rider.speedMps + accel * dt);
+      } else if (brakeKey) {
+        if (this.rider.speedMps > 0.15) {
+          this.rider.speedMps = Math.max(0, this.rider.speedMps - 10.5 * dt);
+        } else {
+          this.rider.speedMps = Math.max(-1.6, this.rider.speedMps - 2.8 * dt);
+        }
+      } else {
+        // Natural Dutch bike coasting roll
+        const drag = 1.35 * dt;
+        if (Math.abs(this.rider.speedMps) <= drag) this.rider.speedMps = 0;
+        else this.rider.speedMps -= Math.sign(this.rider.speedMps) * drag;
+      }
+
+      // Speed-adaptive handlebar steering + banking lean
+      this.rider.steerInput += (steerCmd - this.rider.steerInput) * Math.min(1, dt * 10);
+      const speedNorm = Math.min(1, Math.abs(this.rider.speedMps) / 2.2);
+      const turnRate = (1.65 - Math.min(0.65, Math.abs(this.rider.speedMps) * 0.06)) * Math.max(0.32, speedNorm);
+      const dirSign = this.rider.speedMps >= -0.05 ? 1 : -1;
+      this.rider.yaw += this.rider.steerInput * turnRate * dirSign * dt;
+      this.rider.lean = -this.rider.steerInput * Math.min(0.26, Math.abs(this.rider.speedMps) * 0.032);
+
+      const stepDist = this.rider.speedMps * dt;
+      if (Math.abs(stepDist) > 1e-5) {
+        const fx = Math.sin(this.rider.yaw);
+        const fz = Math.cos(this.rider.yaw);
+        const desiredX = this.rider.x + fx * stepDist;
+        const desiredZ = this.rider.z + fz * stepDist;
+
+        const resolved = resolveRiderStep({
+          x: this.rider.x,
+          z: this.rider.z,
+          nx: desiredX,
+          nz: desiredZ,
+          radius: 0.62,
+          wallGrid: this.buildings?.wallGrid,
+          occ: this.occ,
+          bridges: this.bridges,
+        });
+
+        const actualMoved = Math.hypot(resolved.x - this.rider.x, resolved.z - this.rider.z) * Math.sign(stepDist);
+        const prevY = this.rider.y;
+        this.rider.x = resolved.x;
+        this.rider.z = resolved.z;
+
+        const deck = this.bridges.heightAt(this.rider.x, this.rider.z, fx, fz);
+        const gY = this.groundY(this.rider.x, this.rider.z);
+        this.rider.y = Math.max(gY, deck ?? -Infinity) + 0.085;
+
+        if (Math.abs(actualMoved) > 0.02) {
+          const pitchSample = Math.atan2(this.rider.y - prevY, Math.abs(actualMoved));
+          this.rider.slopePitch += (Math.max(-0.22, Math.min(0.22, pitchSample)) - this.rider.slopePitch) * Math.min(1, dt * 8);
+        }
+
+        this._refreshRiderContext(actualMoved, dt);
+
+        // If riding on the GPX route, keep elevation scrubber synced automatically!
+        if (this.rider.onRoute && this.rider.nearestRouteIdx != null && this.route?.points?.length > 1) {
+          this.progressU = this.rider.nearestRouteIdx / (this.route.points.length - 1);
+          this.callbacks.onScrubPoint?.(this.rider.nearestRouteIdx);
+        }
+      } else {
+        this.cockpit?.update({
+          dt,
+          speedMps: 0,
+          steerInput: this.rider.steerInput,
+          braking: brakeKey,
+          cobbleFactor: 0,
+          streetName: this.rider.streetName,
+          navCue: this.rider.navCue,
+        });
+      }
+    }
+
+    // Camera positioning (Overlook/Map, Cinematically Swooping into Handlebars, Handlebars POV, or Chase 3D)
+    if (this.cameraMode === 'overview' || this.cameraMode === 'overlook') {
       this.controls.update();
+    } else if (this.swoopAnim) {
+      this.swoopAnim.elapsed += dt;
+      const rawT = Math.min(1, this.swoopAnim.elapsed / this.swoopAnim.duration);
+      const ease = 1 - (1 - rawT) ** 3;
+      this._applyPovCamera();
+      const targetPos = this.camera.position.clone();
+      const targetQuat = this.camera.quaternion.clone();
+      this.camera.position.lerpVectors(this.swoopAnim.startPos, targetPos, ease);
+      this.camera.quaternion.slerpQuaternions(this.swoopAnim.startQuat, targetQuat, ease);
+      if (rawT >= 1) this.swoopAnim = null;
     } else if (this.cameraMode === 'pov') {
-      const eye = pose.pos.clone();
-      eye.y += 1.54;
-      eye.addScaledVector(pose.fwd, 0.32);
-      this.camera.position.copy(eye);
-
-      const baseYaw = Math.atan2(pose.fwd.x, pose.fwd.z) + this.chaseOrbitYaw;
-      const pitch = pose.slopePitch * 0.7 - (this.chaseOrbitPitch - 0.21) * 0.8;
-      const look = new THREE.Vector3(
-        eye.x + Math.sin(baseYaw) * Math.cos(pitch) * 25,
-        eye.y + Math.sin(pitch) * 25,
-        eye.z + Math.cos(baseYaw) * Math.cos(pitch) * 25
-      );
-      this.camera.lookAt(look);
+      this._applyPovCamera();
     } else {
-      const baseYaw = Math.atan2(pose.fwd.x, pose.fwd.z) + this.chaseOrbitYaw;
+      const baseYaw = this.rider.yaw + this.chaseOrbitYaw;
       const horizDist = Math.cos(this.chaseOrbitPitch) * this.chaseDist;
       const vertDist = Math.sin(this.chaseOrbitPitch) * this.chaseDist + 0.98;
 
       const desiredCam = new THREE.Vector3(
-        pose.pos.x - Math.sin(baseYaw) * horizDist,
-        pose.pos.y + vertDist,
-        pose.pos.z - Math.cos(baseYaw) * horizDist
+        this.rider.x - Math.sin(baseYaw) * horizDist,
+        this.rider.y + vertDist,
+        this.rider.z - Math.cos(baseYaw) * horizDist
       );
       const groundAtCam =
         (this.terrain.worldXZToElevation(desiredCam.x, desiredCam.z) - this.terrain.minEle) * this.exag;
       desiredCam.y = Math.max(desiredCam.y, groundAtCam + 0.88);
 
       if (this.buildings?.wallGrid.size) {
-        const ax = pose.pos.x;
-        const az = pose.pos.z;
+        const ax = this.rider.x;
+        const az = this.rider.z;
         const rx = desiredCam.x - ax;
         const rz = desiredCam.z - az;
         const cell = 12;
@@ -1886,10 +2568,12 @@ export class GravelReconScene {
       this.camera.position.lerp(desiredCam, this.snapCamera ? 1 : Math.min(1, dt * 10));
       this.snapCamera = false;
 
+      const fx = Math.sin(this.rider.yaw);
+      const fz = Math.cos(this.rider.yaw);
       const lookTarget = new THREE.Vector3(
-        pose.pos.x + pose.fwd.x * 5.2,
-        pose.pos.y + 1.28 + pose.slopePitch * 2.2,
-        pose.pos.z + pose.fwd.z * 5.2
+        this.rider.x + fx * 5.2,
+        this.rider.y + 1.28 + this.rider.slopePitch * 2.2,
+        this.rider.z + fz * 5.2
       );
       this.camera.lookAt(lookTarget);
     }

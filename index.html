@@ -3,20 +3,20 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Gravel Recon 3D — Playable GPX Line & Surface World</title>
+    <title>VisualRecon 3D — First-Person Cycling World for Any GPX Route</title>
     <meta
       name="description"
-      content="Upload any gravel biking GPX route and drop onto a sunlit 3D gravel world with real DEM relief, OSM surface detection, gates, 72h soil conditions, and playable cyclist chase camera."
+      content="Upload any GPX route almost anywhere on Earth — or drop straight into Utrecht & Amsterdam — and ride first-person over the handlebars through living 3D streets, red cycleways, shopfronts, canals, gravel & traffic."
     />
     <link
       rel="icon"
       type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23e08b2c' stroke-width='2.4'%3E%3Cpath d='M3 18L9 7l4 6 3-4 5 9H3z'/%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23e58e26' stroke-width='2.3'%3E%3Ccircle cx='6.5' cy='17.5' r='3.5'/%3E%3Ccircle cx='17.5' cy='17.5' r='3.5'/%3E%3Cpath d='M6.5 17.5L11 10h4l2.5 7.5M10 10L8.5 7H11'/%3E%3C/svg%3E"
     />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
       rel="stylesheet"
     />
     <link rel="stylesheet" href="/src/style.css" />
@@ -24,76 +24,112 @@
   <body>
     <div id="app-shell">
       <!-- Full-bleed 3D World Canvas -->
-      <main id="viewport-container" aria-label="3D Gravel World">
+      <main id="viewport-container" aria-label="3D Cycling World">
         <canvas id="recon-canvas"></canvas>
+
+        <!-- Clickable 3D-Projected Route / Neighborhood Drop-In Pins (Overlook Map Mode) -->
+        <div id="overlook-pins-layer" class="overlook-pins-layer hidden" aria-label="Drop-In Locations"></div>
+
+        <!-- Overlook Map Prompt Banner -->
+        <div id="overlook-banner" class="overlook-banner hidden">
+          <span id="ov-kicker" class="ov-kicker">3D ROUTE OVERLOOK</span>
+          <strong>Click any drop-in pin to swoop down onto the handlebars</strong>
+        </div>
 
         <!-- Drag & Drop GPX Overlay -->
         <div id="dropzone-overlay" class="hidden" aria-hidden="true">
           <div class="dropzone-box">
-            <span class="dropzone-kicker">3D WORLD COMPILER</span>
-            <h2>Drop your .GPX route anywhere</h2>
-            <p>Generates sunlit 3D terrain, gravel surfaces, forests &amp; recon hotspots</p>
+            <span class="dropzone-kicker">LIVE 3D WORLD &amp; GPX COMPILER</span>
+            <h2>Drop your .GPX route from any area</h2>
+            <p>Compiles real 3D streets, red cycleways, buildings, shopfronts, canals, terrain &amp; traffic around your GPX</p>
           </div>
         </div>
 
         <!-- Compilation Toast -->
-        <div id="loading-banner" class="loading-banner" role="status" aria-live="polite">
+        <div id="loading-banner" class="loading-banner hidden" role="status" aria-live="polite">
           <span class="spinner" aria-hidden="true"></span>
-          <span id="loading-text">Building 3D gravel world…</span>
+          <span id="loading-text">Compiling 3D cycling world…</span>
         </div>
       </main>
 
-      <!-- Compact Top HUD Bar -->
+      <!-- Minimalist Translucent Top HUD -->
       <header id="top-bar" class="top-bar">
         <div class="top-left">
-          <div class="brand-badge" title="Gravel Recon 3D">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3">
-              <path d="M3 18L9 7l4 6 3-4 5 9H3z" stroke-linejoin="round" />
+          <div class="brand-badge" title="VisualRecon 3D — Any GPX in 3D">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+              <circle cx="6.5" cy="17.5" r="3.5" />
+              <circle cx="17.5" cy="17.5" r="3.5" />
+              <path d="M6.5 17.5L11 10h4l2.5 7.5M11 10l-1.5-3H7.5" stroke-linejoin="round" stroke-linecap="round" />
             </svg>
-            <h1 class="brand-name">GravelPeaks</h1>
+            <h1 class="brand-name">VisualRecon</h1>
           </div>
 
           <label class="route-picker" for="preset-select">
-            <span class="sr-only">Select route</span>
-            <select id="preset-select" aria-label="Select route">
-              <option value="limburg">NL · South Limburg Holloways</option>
-              <option value="utrecht">NL · Utrecht City &amp; Amelisweerd</option>
-              <option value="veluwe">NL · Posbank &amp; Veluwe Sand</option>
-              <option value="ardennes">BE · Ardennes Forest Ridges</option>
+            <span class="sr-only">Select area or GPX route</span>
+            <select id="preset-select" aria-label="Select area or GPX route">
+              <option value="utrecht_centrum">Utrecht Centrum &amp; Canals (3D City)</option>
+              <option value="amsterdam">Amsterdam Grachten &amp; Vondelpark (Live)</option>
+              <option value="utrecht">Utrecht → Amelisweerd Gravel (Live)</option>
+              <option value="veluwe">Posbank &amp; Veluwe Sand (Live)</option>
+              <option value="limburg">South Limburg Holloways (Live)</option>
+              <option value="ardennes">Ardennes Forest Ridges (Live)</option>
             </select>
           </label>
 
-          <label for="gpx-file-input" id="btn-upload-gpx" class="btn-upload" tabindex="0">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4">
+          <label for="gpx-file-input" id="btn-upload-gpx" class="btn-upload" tabindex="0" title="Upload any .GPX route">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
               <polyline points="17 8 12 3 7 8" />
               <line x1="12" y1="3" x2="12" y2="15" />
             </svg>
-            <span>GPX</span>
+            <span>Upload GPX</span>
           </label>
           <input id="gpx-file-input" type="file" accept=".gpx,application/gpx+xml,text/xml" class="sr-only" />
         </div>
 
         <div class="top-right">
-          <div class="style-pills" role="group" aria-label="3D Environment Style">
-            <button type="button" class="style-btn active" data-style="daylight" id="style-daylight">Daylight</button>
-            <button type="button" class="style-btn" data-style="golden" id="style-golden">Golden</button>
-            <button type="button" class="style-btn" data-style="xray" id="style-xray">Slope X-Ray</button>
+          <!-- Continuous Time-of-Day Slider (Dawn -> Day -> Sunset -> Dusk) -->
+          <div class="tod-control" title="Time of day lighting &amp; window glow">
+            <span id="tod-icon" class="tod-icon">☀</span>
+            <input
+              id="tod-slider"
+              type="range"
+              min="5.5"
+              max="21.2"
+              step="0.1"
+              value="14.5"
+              aria-label="Time of day"
+            />
+            <span id="tod-label" class="tod-label mono">14:30</span>
           </div>
 
-          <button type="button" id="btn-places" class="btn-recon-toggle" aria-pressed="true" title="Show or hide place names">Places</button>
+          <div class="cam-pills" role="group" aria-label="Camera View">
+            <button type="button" class="cam-btn active" data-cam="pov" id="cam-pov">Handlebars</button>
+            <button type="button" class="cam-btn" data-cam="chase" id="cam-chase">Rider 3D</button>
+            <button type="button" class="cam-btn" data-cam="overlook" id="cam-overlook">Drop-In Map</button>
+          </div>
 
-          <button type="button" id="btn-drawer-toggle" class="btn-recon-toggle" aria-expanded="true">
+          <button type="button" id="btn-places" class="btn-recon-toggle" aria-pressed="false" title="Toggle landmark pins">
+            Places
+          </button>
+
+          <button type="button" id="btn-drawer-toggle" class="btn-recon-toggle" aria-expanded="false">
             <span>Recon</span>
-            <span id="badge-hotspot-total" class="count-chip mono">0</span>
+            <span id="badge-hotspot-total" class="count-chip mono">4</span>
           </button>
         </div>
       </header>
 
-      <!-- Collapsible Recon Triage Drawer -->
-      <aside id="triage-drawer" class="triage-drawer" aria-label="Route Recon Triage">
+      <!-- Quick Route & Neighborhood Drop-In Strip (works in Utrecht AND on any uploaded GPX!) -->
+      <nav id="hood-bar" class="hood-bar" aria-label="Route Sector Drop-In">
+        <span class="hood-kicker">DROP IN:</span>
+        <div id="hood-pills" class="hood-pills"></div>
+      </nav>
+
+      <!-- Collapsible GPX Recon Triage & Elevation Scrubber Drawer -->
+      <aside id="triage-drawer" class="triage-drawer closed" aria-label="Route Recon Triage">
         <div class="drawer-head">
-          <span id="route-title" class="drawer-route-title">South Limburg Holloways</span>
+          <span id="route-title" class="drawer-route-title">Utrecht Centrum &amp; Canals</span>
           <button type="button" id="btn-close-drawer" class="btn-close-drawer" aria-label="Close recon drawer">✕</button>
         </div>
 
@@ -118,8 +154,8 @@
 
         <div class="weather-strip">
           <div class="w-top">
-            <span class="w-kicker">72H SOIL &amp; WIND</span>
-            <span id="weather-badge" class="condition-tag">Scanning…</span>
+            <span class="w-kicker">72H SURFACE &amp; WIND</span>
+            <span id="weather-badge" class="condition-tag">Dry</span>
           </div>
           <div class="w-grid">
             <span>Rain <strong id="w-rain" class="mono">—</strong></span>
@@ -133,47 +169,86 @@
           <div id="surface-legend" class="surface-legend"></div>
         </div>
 
+        <div class="drawer-style-row">
+          <span class="w-kicker">TERRAIN VIEW</span>
+          <div class="style-pills" role="group" aria-label="3D Environment Style">
+            <button type="button" class="style-btn active" data-style="daylight" id="style-daylight">Realistic</button>
+            <button type="button" class="style-btn" data-style="golden" id="style-golden">Sunset</button>
+            <button type="button" class="style-btn" data-style="dusk" id="style-dusk">Dusk</button>
+            <button type="button" class="style-btn" data-style="xray" id="style-xray">Slope X-Ray</button>
+          </div>
+        </div>
+
+        <div class="drawer-profile-wrap">
+          <div class="hotspots-head">
+            <span>ELEVATION SCRUBBER</span>
+            <span id="tele-km" class="mono">km 0.00</span>
+          </div>
+          <div class="profile-box">
+            <canvas id="profile-canvas" aria-label="Elevation and surface scrub profile"></canvas>
+          </div>
+        </div>
+
         <div class="hotspots-head">
-          <span>HOTSPOTS TO CHECK</span>
-          <span class="hs-hint">Tap to jump there</span>
+          <span>WAYPOINTS &amp; HOTSPOTS</span>
+          <span class="hs-hint">Tap to jump</span>
         </div>
         <div id="hotspot-list" class="hotspot-list"></div>
       </aside>
 
-      <!-- Live Floating Rider Telemetry Pill + Bottom Scrub Bar -->
-      <section id="bottom-hud" class="bottom-hud" aria-label="Rider Controls and Elevation Scrub">
-        <!-- Live Spot Telemetry Strip -->
-        <div class="telemetry-bar">
-          <div class="tele-main">
-            <span id="tele-km" class="tele-km mono">km 0.00</span>
-            <span id="tele-ele" class="tele-item mono">0 m</span>
-            <span id="tele-grade" class="tele-item mono">0.0%</span>
-            <span id="tele-surface" class="tele-surf-pill">Gravel</span>
-            <span id="tele-bailout" class="tele-bailout mono">Bailout —</span>
+      <!-- BikeNYC-Style Diegetic Bottom Riding HUD: Circular Radar Mini-Map + Street/Nav + Controls -->
+      <section id="bottom-hud" class="bottom-hud" aria-label="Riding Radar and Controls">
+        <!-- Left: Circular Rotating Radar Mini-Map + Current Street & GPX Turn Cue -->
+        <div class="radar-cluster">
+          <button
+            type="button"
+            id="radar-btn"
+            class="radar-wrap"
+            title="Click to open 3D Utrecht Drop-In Map"
+            aria-label="Toggle 3D Overlook Map"
+          >
+            <canvas id="radar-canvas" width="248" height="248"></canvas>
+          </button>
+
+          <div class="street-stack">
+            <div class="street-pill">
+              <span id="hud-street-name" class="street-name">Oudegracht</span>
+              <span id="tele-surface" class="tele-surf-pill">Klinkers</span>
+            </div>
+
+            <div class="nav-pill-row">
+              <span id="hud-nav-cue" class="nav-cue mono">↑ GPX Guided</span>
+              <span id="tele-ele" class="tele-item mono">5 m</span>
+              <span id="tele-grade" class="tele-item mono">0.0%</span>
+              <span id="tele-bailout" class="tele-bailout mono sr-only"></span>
+            </div>
+            <div id="tele-tags" class="tele-tags sr-only"></div>
           </div>
-          <div id="tele-tags" class="tele-tags"></div>
         </div>
 
-        <!-- Bottom Scrub & Camera Card -->
-        <div class="dock-card">
-          <div class="dock-controls">
-            <div class="cam-pills" role="group" aria-label="Camera View">
-              <button type="button" class="cam-btn active" data-cam="chase" id="cam-chase">Rider 3D</button>
-              <button type="button" class="cam-btn" data-cam="pov" id="cam-pov">Handlebar</button>
-              <button type="button" class="cam-btn" data-cam="overview" id="cam-overview">Map</button>
-            </div>
-
-            <div class="ride-actions">
-              <button type="button" id="btn-play" class="btn-ride">
-                <span id="play-icon">▶</span>
-                <span id="play-label">Ride</span>
-              </button>
-              <button type="button" id="btn-speed" class="btn-speed mono" title="Cruise speed">4×</button>
-            </div>
+        <!-- Right: Bell, Auto-Cruise GPX & Contextual Controls -->
+        <div class="action-cluster">
+          <div class="key-hints" aria-hidden="true">
+            <span class="kbd-pill"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Steer &amp; Pedal</span>
+            <span class="kbd-pill"><kbd>B</kbd> Bell</span>
           </div>
 
-          <div class="profile-box">
-            <canvas id="profile-canvas" aria-label="Elevation and surface scrub profile"></canvas>
+          <div class="touch-pad" id="touch-pad" aria-label="Touch steering controls">
+            <button type="button" id="touch-left" class="touch-btn" aria-label="Steer Left">◀</button>
+            <button type="button" id="touch-pedal" class="touch-btn touch-go" aria-label="Pedal Forward">▲ Pedal</button>
+            <button type="button" id="touch-brake" class="touch-btn" aria-label="Brake">■</button>
+            <button type="button" id="touch-right" class="touch-btn" aria-label="Steer Right">▶</button>
+          </div>
+
+          <div class="ride-actions">
+            <button type="button" id="btn-bell" class="btn-bell" title="Ring Dutch bike bell (B)">
+              🔔 <span>Bell</span>
+            </button>
+            <button type="button" id="btn-play" class="btn-ride" title="Auto-cruise along active GPX route">
+              <span id="play-icon">▶</span>
+              <span id="play-label">Cruise GPX</span>
+            </button>
+            <button type="button" id="btn-speed" class="btn-speed mono" title="Auto-cruise speed multiplier">1×</button>
           </div>
         </div>
       </section>
@@ -181,9 +256,9 @@
       <!-- Credits required by the data licences -->
       <footer class="map-credits">
         ©
-        <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>
+        <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>
         · <a href="https://openmaptiles.org" target="_blank" rel="noopener">OpenMapTiles</a> · OpenFreeMap ·
-        <a href="https://3dbag.nl" target="_blank" rel="noopener">3DBAG (CC BY 4.0)</a> · PDOK · Esri · Open-Meteo
+        <a href="https://3dbag.nl" target="_blank" rel="noopener">3DBAG (CC BY 4.0)</a> · PDOK · Open-Meteo
       </footer>
     </div>
 

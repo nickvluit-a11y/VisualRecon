@@ -26,6 +26,16 @@ export function isInsideNetherlandsInterior(lat, lon) {
   return lat >= 50.82 && lat <= 53.54 && lon >= 3.38 && lon <= 7.18;
 }
 
+export function isMobileOrLowMemDevice() {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const isTouchMac = navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1;
+  const isMobileUa = /iPhone|iPad|iPod|Android|Mobile/i.test(ua);
+  const isCoarse = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
+  const lowRam = Boolean(navigator.deviceMemory && navigator.deviceMemory <= 4);
+  return isMobileUa || isTouchMac || isCoarse || lowRam;
+}
+
 function chooseTileRange(minLat, maxLat, minLon, maxLon, maxZ, minZ, maxTiles) {
   for (let z = maxZ; z >= minZ; z--) {
     const x0 = Math.floor(lonToTileX(minLon, z));
@@ -149,8 +159,9 @@ export async function compileTerrainForRoute(route, onProgress) {
   const centerLon = (minLon + maxLon) / 2;
   const usePdok = isInsideNetherlandsInterior(centerLat, centerLon);
 
-  const demSpec = chooseTileRange(minLat, maxLat, minLon, maxLon, 14, 9, 24);
-  const orthoSpec = chooseTileRange(minLat, maxLat, minLon, maxLon, 17, 11, 110);
+  const isLean = isMobileOrLowMemDevice();
+  const demSpec = chooseTileRange(minLat, maxLat, minLon, maxLon, 14, 9, 16);
+  const orthoSpec = chooseTileRange(minLat, maxLat, minLon, maxLon, 16, 11, isLean ? 20 : 36);
 
   const z = demSpec.z;
   const n = 2 ** z;
@@ -215,9 +226,10 @@ export async function compileTerrainForRoute(route, onProgress) {
     satLoadedCount++;
   }
 
-  // Aim for ~12 m terrain cells so hills stay round; long routes fall back to a coarser grid
-  const gridX = Math.max(128, Math.min(512, Math.round(widthM / 12)));
-  const gridY = Math.max(128, Math.min(512, Math.round(depthM / 12)));
+  // Aim for ~12 m terrain cells so hills stay round; lean mobile tier caps at 256x256
+  const maxGrid = isLean ? 256 : 384;
+  const gridX = Math.max(128, Math.min(maxGrid, Math.round(widthM / 12)));
+  const gridY = Math.max(128, Math.min(maxGrid, Math.round(depthM / 12)));
   const gw = gridX + 1;
   const gh = gridY + 1;
   const rawGrid = new Float32Array(gw * gh);
@@ -260,6 +272,9 @@ export async function compileTerrainForRoute(route, onProgress) {
     const base = route.points[0]?.gpxEle ?? 12;
     rawGrid.fill(base);
   }
+  // Free native 2D canvas backing store immediately (essential for WebKit / iOS Safari!)
+  demCanvas.width = 0;
+  demCanvas.height = 0;
 
   // Gaussian smoothing removes canopy/roof lumps in the elevation data so streets stay smooth
   const smoothed = new Float32Array(rawGrid);
@@ -293,7 +308,7 @@ export async function compileTerrainForRoute(route, onProgress) {
     if (smoothed[i] > maxEle) maxEle = smoothed[i];
   }
 
-  // Build crisp 2048x2048 True-Color Macro Orthophoto Canvas (NO blur!)
+  // Build crisp True-Color Macro Orthophoto Canvas (1024 on mobile = 4 MB, 2048 on desktop = 16 MB; never 67 MB 4096!)
   const ofxMin = lonToTileX(minLon, orthoSpec.z);
   const ofxMax = lonToTileX(maxLon, orthoSpec.z);
   const ofyMin = latToTileY(maxLat, orthoSpec.z);
@@ -304,23 +319,28 @@ export async function compileTerrainForRoute(route, onProgress) {
   const cropW = (ofxMax - ofxMin) * 256;
   const cropH = (ofyMax - ofyMin) * 256;
 
-  const orthoSize = Math.max(cropW, cropH) > 2600 ? 4096 : 2048;
+  const orthoSize = isLean ? 1024 : 2048;
   const orthoCanvas = document.createElement('canvas');
   orthoCanvas.width = orthoSize;
   orthoCanvas.height = orthoSize;
-  const orthoCtx = orthoCanvas.getContext('2d', { willReadFrequently: true });
+  const orthoCtx = orthoCanvas.getContext('2d');
   orthoCtx.imageSmoothingEnabled = true;
   orthoCtx.imageSmoothingQuality = 'high';
   orthoCtx.drawImage(satRawCanvas, cropX, cropY, cropW, cropH, 0, 0, orthoSize, orthoSize);
+  // Immediately release raw stitched satellite canvas (~25-32 MB saved!)
+  satRawCanvas.width = 0;
+  satRawCanvas.height = 0;
 
-  // Smaller pixel buffer for fast roof-colour & tree-crown lookups
-  const sampleSize = 2048;
+  // Compact 512x512 (1 MB) pixel buffer for fast roof-colour & tree-crown lookups
+  const sampleSize = 512;
   const sampleCanvas = document.createElement('canvas');
   sampleCanvas.width = sampleSize;
   sampleCanvas.height = sampleSize;
   const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
   sampleCtx.drawImage(orthoCanvas, 0, 0, sampleSize, sampleSize);
-  const sampleData = sampleCtx.getImageData(0, 0, sampleSize, sampleSize).data;
+  const sampleData = new Uint8Array(sampleCtx.getImageData(0, 0, sampleSize, sampleSize).data);
+  sampleCanvas.width = 0;
+  sampleCanvas.height = 0;
 
   function latLonToUV(lat, lon) {
     const fx = lonToTileX(lon, z);
@@ -385,7 +405,7 @@ export async function compileTerrainForRoute(route, onProgress) {
     return { isTreeCanopy, isWater, lum, greenExcess };
   }
 
-  const xrayCanvas = buildSlopeXrayCanvas(smoothed, gw, gh, widthM, depthM, minEle, maxEle, 1024);
+  const xrayCanvas = buildSlopeXrayCanvas(smoothed, gw, gh, widthM, depthM, minEle, maxEle, isLean ? 256 : 512);
 
   function getElevationAtUV(u, v) {
     const cu = Math.max(0, Math.min(1, u)) * gridX;
@@ -499,6 +519,60 @@ export async function compileTerrainForRoute(route, onProgress) {
     worldXZToElevation,
     slippyTileToWorldBounds,
   };
+}
+
+/**
+ * Hybrid Vector + Orthophoto Ground Finish (fietsendoorutrecht clarity anywhere on Earth):
+ * - Preserves 100% true-color aerial orthophotos across countryside fields, farm tracks, sand, hills & forests.
+ * - Paints clean vector European courtyard stone, park turf, and canal beds inside mapped urban/town blocks
+ *   and under 3D building footprints so squashed 2D satellite car roofs & roof parallax ghosts never bleed onto city streets!
+ */
+export function applyHybridVectorUrbanOverlay(terrain, recon) {
+  if (!terrain?.orthoCanvas || terrain.isCityPack || !recon) return;
+  const hasUrban = (recon.urbanPolys?.length || 0) > 0 || (recon.buildings?.length || 0) > 40;
+  if (!hasUrban) return;
+
+  const canvas = terrain.orthoCanvas;
+  const w = canvas.width;
+  const h = canvas.height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const fillPolys = (polys, fillStyle, alpha = 1, strokePadPx = 0) => {
+    if (!polys?.length) return;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = fillStyle;
+    if (strokePadPx > 0) {
+      ctx.strokeStyle = fillStyle;
+      ctx.lineWidth = strokePadPx;
+      ctx.lineJoin = 'round';
+    }
+    for (const p of polys) {
+      if (!p.outer || p.outer.length < 3) continue;
+      ctx.beginPath();
+      for (let i = 0; i < p.outer.length; i++) {
+        const { u, v } = terrain.latLonToUV(p.outer[i][0], p.outer[i][1]);
+        const px = u * w;
+        const py = v * h;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+      if (strokePadPx > 0) ctx.stroke();
+    }
+    ctx.restore();
+  };
+
+  // 1. Clean warm Dutch/European plaza & courtyard stone over residential/commercial/retail blocks
+  fillPolys(recon.urbanPolys, '#646059', 0.88);
+  // 2. Clean building-pad halo (erases oblique satellite roof lean & dark roof shadows beside 3D walls!)
+  const pxPerMeter = w / Math.max(200, terrain.widthM);
+  fillPolys((recon.buildings || []).slice(0, 9000), '#5f5b54', 0.94, Math.max(1.5, pxPerMeter * 3.2));
+  // 3. Crisp green parks & deep canal/river beds on top
+  fillPolys(recon.parkPolys, '#4c663c', 0.86);
+  fillPolys(recon.waterPolys, '#1e3338', 0.95);
 }
 
 function buildSlopeXrayCanvas(heights, gw, gh, widthM, depthM, minEle, maxEle, size) {

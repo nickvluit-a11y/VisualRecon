@@ -30,17 +30,93 @@ export function slimBagFeature(feature, transform) {
   }
   if (!surfaces.length) return null;
   const v = feature.vertices.map((p) => p.map((c, k) => Math.round((c * scale[k] + translate[k]) * 100) / 100));
+  let minZ = Infinity;
+  for (let i = 0; i < v.length; i++) {
+    if (v[i][2] < minZ) minZ = v[i][2];
+  }
   return {
     id: feature.id,
     year: Number(attrs.oorspronkelijkbouwjaar) || 0,
-    ground: attrs.b3_h_maaiveld ?? Math.min(...v.map((p) => p[2])),
+    ground: attrs.b3_h_maaiveld ?? (Number.isFinite(minZ) ? minZ : 0),
     v,
     s: surfaces,
   };
 }
 
+/**
+ * Strips raw OSM 0.6 map.json elements down to only the tags/ways/nodes used by 3D recon
+ * (eliminating relations, Dutch BAG / European apartment address nodes, audit metadata, and unreferenced nodes).
+ */
+export function slimOsmElements(elements) {
+  const keptWays = [];
+  const neededNodeIds = new Set();
+
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i];
+    if (el.type !== 'way' || !el.tags || !Array.isArray(el.nodes) || el.nodes.length < 2) continue;
+    const t = el.tags;
+    const hasRichBuilding =
+      (t.building || t['building:part']) &&
+      Boolean(
+        t['roof:shape'] ||
+          t['building:colour'] ||
+          t['building:material'] ||
+          t['roof:colour'] ||
+          /^(church|cathedral|chapel|castle|tower|windmill|train_station)$/.test(t.building || '')
+      );
+    const keepWay =
+      Boolean(
+        t.highway ||
+          t.waterway ||
+          t.natural ||
+          t.landuse === 'forest' ||
+          t.shop ||
+          t.amenity ||
+          t.man_made ||
+          t.historic ||
+          t.tourism ||
+          t.leisure ||
+          t.barrier ||
+          hasRichBuilding
+      );
+    if (!keepWay) continue;
+    keptWays.push({ type: 'way', id: el.id, nodes: el.nodes, tags: t });
+    for (let k = 0; k < el.nodes.length; k++) neededNodeIds.add(el.nodes[k]);
+  }
+
+  const out = [];
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i];
+    if (el.type !== 'node') continue;
+    const t = el.tags;
+    const hasPointTag =
+      t &&
+      Boolean(
+        t.shop ||
+          t.amenity ||
+          t.highway ||
+          t.barrier ||
+          t.natural ||
+          t.man_made ||
+          t.historic ||
+          t.tourism ||
+          t.leisure
+      );
+    if (!hasPointTag && !neededNodeIds.has(el.id)) continue;
+    if (hasPointTag) {
+      out.push({ type: 'node', id: el.id, lat: el.lat, lon: el.lon, tags: t });
+    } else {
+      out.push({ type: 'node', id: el.id, lat: el.lat, lon: el.lon });
+    }
+  }
+
+  for (let i = 0; i < keptWays.length; i++) out.push(keptWays[i]);
+  return out;
+}
+
 export function createGeoProxy() {
   const memCache = new Map();
+  const slimOsmCache = new Map();
   const MAX_CACHE = 900;
   let cachedOfmTemplate = null;
 
@@ -80,7 +156,7 @@ export function createGeoProxy() {
     if (preferPdok && z <= 19) {
       try {
         const pdokUrl = `https://service.pdok.nl/hwh/luchtfotorgb/wmts/v1_0/Actueel_orthoHR/EPSG:3857/${z}/${wx}/${ty}.jpeg`;
-        const r = await cleanFetchBuffer(pdokUrl, 'image/jpeg', 6000);
+        const r = await cleanFetchBuffer(pdokUrl, 'image/jpeg', 4200);
         // Blank outside-NL PDOK JPEGs are ~1651 bytes; real aerial tiles are >3800 bytes
         if (r.ok && r.body.length > 3500) {
           return { mime: 'image/jpeg', body: r.body };
@@ -92,7 +168,7 @@ export function createGeoProxy() {
     if (z <= 18) {
       try {
         const esriUrl = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${ty}/${wx}`;
-        const r = await cleanFetchBuffer(esriUrl, 'image/jpeg', 6500);
+        const r = await cleanFetchBuffer(esriUrl, 'image/jpeg', 4200);
         if (r.ok && r.body.length > 2500) {
           return { mime: r.contentType || 'image/jpeg', body: r.body };
         }
@@ -111,9 +187,9 @@ export function createGeoProxy() {
     const base = 'https://api.3dbag.nl/collections/pand/items';
     let url = `${base}?bbox=${key}&limit=100`;
     const buildings = [];
-    // The API returns pages of 10 by default, so follow "next" links until the cell is complete
-    for (let page = 0; url && page < 60; page++) {
-      const r = await cleanFetchBuffer(url, 'application/json', 15000);
+    // Cap to 14 pages per cell so dense urban cells stay fast and lightweight
+    for (let page = 0; url && page < 14; page++) {
+      const r = await cleanFetchBuffer(url, 'application/json', 12000);
       if (!r.ok) throw new Error(`3DBAG answered ${r.status}`);
       const json = JSON.parse(r.body.toString('utf8'));
       const tr = json.metadata?.transform;
@@ -125,7 +201,7 @@ export function createGeoProxy() {
       url = next && next.startsWith(base) ? next : null;
     }
     const payload = JSON.stringify({ buildings });
-    if (bagCells.size >= 250) bagCells.delete(bagCells.keys().next().value);
+    if (bagCells.size >= 200) bagCells.delete(bagCells.keys().next().value);
     bagCells.set(key, payload);
     return payload;
   }
@@ -148,7 +224,7 @@ export function createGeoProxy() {
 
         const n = 2 ** z;
         const outTiles = [];
-        const chunkSize = 12;
+        const chunkSize = 18;
 
         for (let i = 0; i < coords.length; i += chunkSize) {
           const slice = coords.slice(i, i + chunkSize);
@@ -158,7 +234,7 @@ export function createGeoProxy() {
               if (kind === 'dem') {
                 try {
                   const u = `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${wx}/${ty}.png`;
-                  const r = await cleanFetchBuffer(u, 'image/png', 6500);
+                  const r = await cleanFetchBuffer(u, 'image/png', 4500);
                   if (!r.ok) return null;
                   return { tx, ty, mime: 'image/png', b64: r.body.toString('base64') };
                 } catch {
@@ -241,7 +317,7 @@ export function createGeoProxy() {
       return;
     }
 
-    // 3. Batched OSM 0.6 Micro-Corridor endpoint
+    // 3. Batched OSM 0.6 Micro-Corridor endpoint (server-slimmed to strip BAG address/building bloat by ~50x!)
     if (rawUrl.startsWith('/api/osm-batch?')) {
       try {
         const qs = new URL(rawUrl, 'http://localhost').searchParams;
@@ -251,22 +327,39 @@ export function createGeoProxy() {
           .slice(0, 14);
 
         const payloads = [];
-        const batchSize = 7;
+        const batchSize = 2;
         for (let i = 0; i < boxes.length; i += batchSize) {
           const slice = boxes.slice(i, i + batchSize);
           const chunk = await Promise.all(
             slice.map(async (bboxStr) => {
+              if (slimOsmCache.has(bboxStr)) return slimOsmCache.get(bboxStr);
+              const ctrl = new AbortController();
+              const timer = setTimeout(() => ctrl.abort(), 5000);
               try {
-                const r = await cleanFetchBuffer(
-                  `https://api.openstreetmap.org/api/0.6/map.json?bbox=${bboxStr}`,
-                  'application/json',
-                  5500
-                );
-                if (!r.ok) return null;
-                const parsed = JSON.parse(r.body.toString('utf8'));
-                return parsed?.elements ? { bbox: bboxStr.split(',').map(Number), elements: parsed.elements } : null;
+                const upstreamRes = await fetch(`https://api.openstreetmap.org/api/0.6/map.json?bbox=${bboxStr}`, {
+                  method: 'GET',
+                  signal: ctrl.signal,
+                  headers: {
+                    'User-Agent': 'GravelPeaks-DigitalTwin/4.0',
+                    Accept: 'application/json',
+                  },
+                });
+                if (!upstreamRes.ok) return null;
+                const parsed = await upstreamRes.json();
+                if (!Array.isArray(parsed?.elements)) return null;
+                const slim = {
+                  bbox: bboxStr.split(',').map(Number),
+                  elements: slimOsmElements(parsed.elements),
+                };
+                if (slimOsmCache.size >= 400) {
+                  slimOsmCache.delete(slimOsmCache.keys().next().value);
+                }
+                slimOsmCache.set(bboxStr, slim);
+                return slim;
               } catch {
                 return null;
+              } finally {
+                clearTimeout(timer);
               }
             })
           );
@@ -278,6 +371,7 @@ export function createGeoProxy() {
         const out = Buffer.from(JSON.stringify({ payloads }));
         res.statusCode = 200;
         res.setHeader('Content-Type', 'application/json');
+        res.setHeader('Cache-Control', 'public, max-age=1800');
         res.end(out);
       } catch (err) {
         res.statusCode = 200;
@@ -307,9 +401,9 @@ export function createGeoProxy() {
         const payload = await fetchBagCell(bbox);
         res.setHeader('Cache-Control', 'public, max-age=86400');
         res.end(payload);
-      } catch (err) {
-        res.statusCode = 502;
-        res.end(JSON.stringify({ error: err?.message || '3DBAG unavailable' }));
+      } catch {
+        res.statusCode = 200;
+        res.end(JSON.stringify({ buildings: [] }));
       }
       return;
     }
@@ -322,7 +416,7 @@ export function createGeoProxy() {
     const upstreamUrl = targetBase + rawUrl.slice(prefix.length);
 
     try {
-      const r = await cleanFetchBuffer(upstreamUrl, req.headers['accept'] || '*/*', 8000);
+      const r = await cleanFetchBuffer(upstreamUrl, req.headers['accept'] || '*/*', 6000);
       res.statusCode = r.status;
       res.setHeader('Content-Type', r.contentType);
       res.setHeader('Access-Control-Allow-Origin', '*');
@@ -331,6 +425,12 @@ export function createGeoProxy() {
       }
       res.end(r.body);
     } catch (err) {
+      if (prefix.includes('weather')) {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ unavailable: true }));
+        return;
+      }
       res.statusCode = 502;
       res.setHeader('Content-Type', 'text/plain');
       res.end(`Upstream fetch error: ${err?.message || 'timeout'}`);

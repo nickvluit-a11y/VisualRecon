@@ -3,7 +3,7 @@
 
 import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
-import { lonToTileX, latToTileY } from './terrain.js';
+import { isMobileOrLowMemDevice, lonToTileX, latToTileY } from './terrain.js';
 
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
@@ -78,6 +78,8 @@ export async function fetchWorldVectorTiles(route, onProgress) {
     buildings: [],
     roads: [],
     roadNames: [],
+    shops: [],
+    bikeParkings: [],
     waterPolys: [],
     waterways: [],
     woodPolys: [],
@@ -181,6 +183,9 @@ export async function fetchWorldVectorTiles(route, onProgress) {
 
   const buildings = [];
   const roads = [];
+  const roadNameSegs = [];
+  const mvtShops = [];
+  const mvtBikeParkings = [];
   const waterPolys = [];
   const waterways = [];
   const woodPolys = [];
@@ -189,6 +194,33 @@ export async function fetchWorldVectorTiles(route, onProgress) {
   const rails = [];
   const pois = [];
   let loadedTiles = 0;
+
+  const SHOP_POI_CLASSES = new Set([
+    'shop',
+    'cafe',
+    'restaurant',
+    'bakery',
+    'bar',
+    'pub',
+    'fast_food',
+    'ice_cream',
+    'biergarten',
+    'grocery',
+    'supermarket',
+    'clothes',
+    'books',
+    'bicycle',
+    'bicycle_rental',
+    'pharmacy',
+    'hairdresser',
+    'butcher',
+    'florist',
+    'deli',
+    'confectionery',
+    'alcohol',
+    'beverages',
+    'boutique',
+  ]);
 
   for (const { tx, ty, buf } of buffers) {
     if (!buf) continue;
@@ -253,7 +285,7 @@ export async function fetchWorldVectorTiles(route, onProgress) {
           const cLat = sumLat / outer.length;
           const cLon = sumLon / outer.length;
           const distM = minDistToRouteM(cLat, cLon);
-          if (distM > 780) continue;
+          if (distM > 820) continue;
 
           // Compute approximate footprint area (m^2) for realistic height & roof synthesis
           let areaM2 = 0;
@@ -320,7 +352,17 @@ export async function fetchWorldVectorTiles(route, onProgress) {
                         ? 3.0
                         : 2.0;
 
-        const isPaved = !['track', 'path'].includes(cls) || subcls === 'cycleway' || subcls === 'pedestrian';
+        const surf = String(p.surface || '').toLowerCase();
+        const isPaved =
+          (!['track', 'path'].includes(cls) || subcls === 'cycleway' || subcls === 'pedestrian') &&
+          !['unpaved', 'gravel', 'dirt', 'sand', 'ground', 'grass'].includes(surf);
+        const isBrick =
+          ['paving_stones', 'bricks', 'sett', 'cobblestone'].includes(surf) ||
+          subcls === 'living_street' ||
+          subcls === 'pedestrian';
+        const hasBikeLane =
+          subcls === 'cycleway' || p.bicycle === 'designated' || p.bicycle === 'yes';
+        const rawOneway = Number(p.oneway) || 0;
 
         const lines = feat.loadGeometry();
         for (const line of lines) {
@@ -329,12 +371,52 @@ export async function fetchWorldVectorTiles(route, onProgress) {
           for (let k = 0; k < line.length; k++) {
             coords.push(tileXYToLatLon(tx + line[k].x / extent, ty + line[k].y / extent, z));
           }
-          if (!coords.some((c, k) => (k % 3 === 0 || k === coords.length - 1) && minDistToRouteM(c[0], c[1]) < 820)) continue;
+          if (!coords.some((c, k) => (k % 3 === 0 || k === coords.length - 1) && minDistToRouteM(c[0], c[1]) < 840)) continue;
           if (isRail) {
             rails.push({ coords, brunnel });
             continue;
           }
-          roads.push({ coords, cls, subcls, brunnel, widthM, isPaved, surface: p.surface || '' });
+          if (rawOneway === -1) coords.reverse();
+          roads.push({
+            coords,
+            name: p.name || '',
+            cls,
+            subcls,
+            brunnel,
+            widthM,
+            isPaved,
+            isBrick,
+            hasBikeLane,
+            oneway: rawOneway === 1 || rawOneway === -1,
+            surface: surf,
+          });
+        }
+      }
+    }
+
+    // 2b. Street names across the entire z14 tile (OpenMapTiles transportation_name layer)
+    const tnLayer = vt.layers.transportation_name;
+    if (tnLayer) {
+      for (let i = 0; i < tnLayer.length; i++) {
+        const feat = tnLayer.feature(i);
+        if (feat.type !== 2) continue;
+        const p = feat.properties;
+        const name = p['name:nl'] || p.name || p['name:en'] || p.ref || '';
+        if (!name) continue;
+        const extent = feat.extent || 4096;
+        for (const line of feat.loadGeometry()) {
+          if (line.length < 2) continue;
+          const coords = line.map((pt) => tileXYToLatLon(tx + pt.x / extent, ty + pt.y / extent, z));
+          if (!coords.some((c) => minDistToRouteM(c[0], c[1]) < 860)) continue;
+          for (let k = 0; k < coords.length - 1; k++) {
+            roadNameSegs.push({
+              aLat: coords[k][0],
+              aLon: coords[k][1],
+              bLat: coords[k + 1][0],
+              bLon: coords[k + 1][1],
+              name,
+            });
+          }
         }
       }
     }
@@ -414,36 +496,102 @@ export async function fetchWorldVectorTiles(route, onProgress) {
         }
       }
     }
+
+    // 7. POIs: shops, cafés, bakeries, restaurants, bike parkings & named landmarks
+    const poiLayer = vt.layers.poi;
+    if (poiLayer) {
+      for (let i = 0; i < poiLayer.length; i++) {
+        const f = poiLayer.feature(i);
+        if (f.type !== 1) continue;
+        const q = f.loadGeometry()?.[0]?.[0];
+        if (!q) continue;
+        const [lat, lon] = tileXYToLatLon(tx + q.x / (f.extent || 4096), ty + q.y / (f.extent || 4096), z);
+        if (minDistToRouteM(lat, lon) > 800) continue;
+
+        const cls = String(f.properties.class || '').toLowerCase();
+        const sub = String(f.properties.subclass || '').toLowerCase();
+        const name = f.properties['name:nl'] || f.properties.name || '';
+
+        if (sub === 'bicycle_parking' && mvtBikeParkings.length < 500) {
+          mvtBikeParkings.push({ lat, lon });
+        }
+
+        if (name) {
+          pois.push({ lat, lon, name, cls, sub, rank: Number(f.properties.rank) || 99 });
+          if ((SHOP_POI_CLASSES.has(cls) || SHOP_POI_CLASSES.has(sub)) && mvtShops.length < 900) {
+            mvtShops.push({
+              lat,
+              lon,
+              name: String(name).trim().slice(0, 32),
+              kind: sub || cls || 'shop',
+            });
+          }
+        }
+      }
+    }
   }
 
-  // Named places, used for landmark labels
-  for (const { tx, ty, buf } of buffers) {
-    if (!buf) continue;
-    try {
-      const layer = new VectorTile(new PbfReader(buf)).layers.poi;
-      if (!layer) continue;
-      for (let i = 0; i < layer.length; i++) {
-        const f = layer.feature(i);
-        const name = f.properties['name:nl'] || f.properties.name;
-        if (f.type !== 1 || !name) continue;
-        const q = f.loadGeometry()[0][0];
-        const [lat, lon] = tileXYToLatLon(tx + q.x / f.extent, ty + q.y / f.extent, z);
-        if (minDistToRouteM(lat, lon) > 800) continue;
-        pois.push({ lat, lon, name, cls: f.properties.class || '', sub: f.properties.subclass || '', rank: Number(f.properties.rank) || 99 });
+  // Stamp real street names from transportation_name onto MVT roads globally
+  if (roadNameSegs.length && roads.length) {
+    const nCell = 0.0022;
+    const nameGrid = new Map();
+    for (const seg of roadNameSegs) {
+      const steps = Math.max(
+        1,
+        Math.ceil(Math.max(Math.abs(seg.bLat - seg.aLat), Math.abs(seg.bLon - seg.aLon)) / (nCell * 0.5))
+      );
+      let prev = '';
+      for (let i = 0; i <= steps; i++) {
+        const la = seg.aLat + ((seg.bLat - seg.aLat) * i) / steps;
+        const lo = seg.aLon + ((seg.bLon - seg.aLon) * i) / steps;
+        const k = `${Math.floor(la / nCell)}:${Math.floor(lo / nCell)}`;
+        if (k === prev) continue;
+        prev = k;
+        if (!nameGrid.has(k)) nameGrid.set(k, []);
+        nameGrid.get(k).push(seg);
       }
-    } catch {
-      /* tile without readable places */
+    }
+
+    for (const r of roads) {
+      if (r.name || !r.coords?.length) continue;
+      const mid = r.coords[Math.floor(r.coords.length / 2)];
+      const gy = Math.floor(mid[0] / nCell);
+      const gx = Math.floor(mid[1] / nCell);
+      let bestName = '';
+      let bestD = 16;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const list = nameGrid.get(`${gy + dy}:${gx + dx}`);
+          if (!list) continue;
+          for (const seg of list) {
+            const px = (mid[1] - seg.aLon) * cosLat * 111320;
+            const py = (mid[0] - seg.aLat) * 111320;
+            const ex = (seg.bLon - seg.aLon) * cosLat * 111320;
+            const ey = (seg.bLat - seg.aLat) * 111320;
+            const l2 = ex * ex + ey * ey || 1;
+            const t = Math.max(0, Math.min(1, (px * ex + py * ey) / l2));
+            const d = Math.hypot(px - ex * t, py - ey * t);
+            if (d < bestD) {
+              bestD = d;
+              bestName = seg.name;
+            }
+          }
+        }
+      }
+      if (bestName) r.name = bestName;
     }
   }
 
   // Prioritize closest buildings to the route so rider corridor is 100% complete at locked 60fps
   buildings.sort((a, b) => a.distToRouteM - b.distToRouteM);
-  const cappedBuildings = buildings.slice(0, 8500);
+  const cappedBuildings = buildings.slice(0, isMobileOrLowMemDevice() ? 4200 : 8800);
 
   return {
     available: loadedTiles > 0,
     buildings: cappedBuildings,
     roads,
+    shops: mvtShops,
+    bikeParkings: mvtBikeParkings,
     waterPolys,
     waterways,
     woodPolys,
